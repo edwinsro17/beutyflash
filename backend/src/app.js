@@ -99,6 +99,10 @@ const {
   obtenerEstadoSesionKyc,
   obtenerUrlFirmadaDocumentoKyc,
 } = require('./modules/kyc/kycVerification.service');
+const {
+  obtenerProfesionalesAlternativosParaSolicitud,
+  ejecutarCambioProfesionalSeguro,
+} = require('./modules/bookings/waitingRecommendation.service');
 
 function parseBody(req) {
   return new Promise((resolve, reject) => {
@@ -700,6 +704,41 @@ async function handleApiRequest(req, res) {
         estado: 'cancelada',
         reembolso: refundRes,
       });
+      return;
+    }
+
+    const matchAlternatives = pathname.match(/^\/api\/v1\/bookings\/([^/]+)\/alternatives$/);
+    if (matchAlternatives && method === 'GET') {
+      const bookingCode = decodeURIComponent(matchAlternatives[1]);
+      sendJson(
+        res,
+        200,
+        await obtenerProfesionalesAlternativosParaSolicitud({
+          codigoReserva: bookingCode,
+          clienteLat: query.lat ?? null,
+          clienteLng: query.lng ?? null,
+        })
+      );
+      return;
+    }
+
+    const matchSwitchPro = pathname.match(/^\/api\/v1\/bookings\/([^/]+)\/switch-professional$/);
+    if (matchSwitchPro && method === 'POST') {
+      const body = await parseBody(req);
+      const bookingCode = decodeURIComponent(matchSwitchPro[1]);
+      const result = await ejecutarCambioProfesionalSeguro({
+        codigoReservaAnterior: bookingCode,
+        nuevoProfesionalId: body.nuevo_profesional_id || body.new_professional_id,
+        idempotencyKey:
+          body.idempotency_key || req.headers['idempotency-key'] || null,
+        clienteId: body.cliente_id || req.headers['x-user-id'] || null,
+        nuevoPrecioServicioCop: body.nuevo_precio_servicio_cop ?? null,
+        nuevoProfesionalNombre: body.nuevo_profesional_nombre || null,
+        nuevoProfesionalFoto: body.nuevo_profesional_foto || null,
+        nuevaLatPro: body.nueva_lat_pro ?? null,
+        nuevaLngPro: body.nueva_lng_pro ?? null,
+      });
+      sendJson(res, result.exito ? 200 : result.codigo === 'ALREADY_RESPONDED' ? 409 : 422, result);
       return;
     }
 

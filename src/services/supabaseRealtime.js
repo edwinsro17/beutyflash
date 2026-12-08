@@ -453,3 +453,117 @@ export function subscribeBookingTrackingRealtime(codigoReserva, onTrackingUpdate
     }
   };
 }
+
+
+/**
+ * Suscribe a cambios en vivo de disponibilidad (`perfiles_profesionales`) y reservas (`solicitudes_uber`)
+ * para actualizar automáticamente las recomendaciones de profesionales alternativos en la pantalla de espera.
+ * @param {() => void} onAvailabilityChange
+ * @returns {() => void}
+ */
+export function subscribeAlternativeProsRealtime(onAvailabilityChange) {
+  if (typeof WebSocket === 'undefined' || typeof onAvailabilityChange !== 'function') {
+    return () => {};
+  }
+
+  const wsUrl = buildRealtimeWsUrl();
+  if (!wsUrl) return () => {};
+
+  let ws = null;
+  let closedByCaller = false;
+  let heartbeatTimer = null;
+  let reconnectTimer = null;
+  let refCounter = 1;
+  let reconnectAttempt = 0;
+
+  const topic = 'realtime:public:waiting_alternatives';
+
+  const clearTimers = () => {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  };
+
+  const connect = () => {
+    if (closedByCaller) return;
+    clearTimers();
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch (_e) {
+      return;
+    }
+
+    ws.onopen = () => {
+      reconnectAttempt = 0;
+      const joinMsg = {
+        topic,
+        event: 'phx_join',
+        payload: {
+          config: {
+            broadcast: { self: false },
+            presence: { key: '' },
+            postgres_changes: [
+              { event: 'UPDATE', schema: 'public', table: 'perfiles_profesionales' },
+              { event: 'INSERT', schema: 'public', table: 'solicitudes_uber' },
+              { event: 'UPDATE', schema: 'public', table: 'solicitudes_uber' },
+            ],
+          },
+          access_token: SUPABASE_PUBLISHABLE_KEY,
+        },
+        ref: String(refCounter++),
+      };
+      try {
+        ws.send(JSON.stringify(joinMsg));
+      } catch (_e) {}
+
+      heartbeatTimer = setInterval(() => {
+        if (ws && ws.readyState === 1) {
+          try {
+            ws.send(
+              JSON.stringify({
+                topic: 'phoenix',
+                event: 'heartbeat',
+                payload: {},
+                ref: String(refCounter++),
+              })
+            );
+          } catch (_e) {}
+        }
+      }, 25000);
+    };
+
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg?.event === 'postgres_changes') {
+          onAvailabilityChange();
+        }
+      } catch (_e) {}
+    };
+
+    ws.onclose = () => {
+      clearTimers();
+      if (closedByCaller) return;
+      reconnectAttempt = Math.min(reconnectAttempt + 1, 5);
+      reconnectTimer = setTimeout(connect, Math.min(2000 * reconnectAttempt, 10000));
+    };
+  };
+
+  connect();
+
+  return () => {
+    closedByCaller = true;
+    clearTimers();
+    if (ws) {
+      try {
+        ws.close();
+      } catch (_e) {}
+      ws = null;
+    }
+  };
+}

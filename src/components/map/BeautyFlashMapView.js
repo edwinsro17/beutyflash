@@ -9,7 +9,7 @@
  */
 import React, { useRef, useEffect, useState, useCallback } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, ActivityIndicator } from 'react-native';
-import MapView, { Marker, Polyline, PROVIDER_GOOGLE } from 'react-native-maps';
+import MapView, { Marker, Polyline, Circle, PROVIDER_GOOGLE } from 'react-native-maps';
 import { colors } from '../../theme/palette';
 import { ESTADOS_SOLICITUD_OFICIALES } from '../../patterns/RequestStateFactory';
 import {
@@ -28,6 +28,8 @@ export default function BeautyFlashMapView({
   fullScreen = false,
   height = 280,
   gpsSignalLost = false,
+  radarSearching = false,
+  alternativeMarkers = [],
   onPressMarker = null,
   onRouteCalculated = null,
 }) {
@@ -40,6 +42,19 @@ export default function BeautyFlashMapView({
   const [routeVersion, setRouteVersion] = useState(0);
   const [rutaMeta, setRutaMeta] = useState(null);
   const [cargandoRuta, setCargandoRuta] = useState(false);
+  const [radarPhase, setRadarPhase] = useState(0);
+
+  // Animación fluida de ondas concéntricas tipo radar en Google Maps (no bloquea gestos del mapa)
+  useEffect(() => {
+    if (!radarSearching) {
+      setRadarPhase(0);
+      return undefined;
+    }
+    const interval = setInterval(() => {
+      setRadarPhase((p) => (p + 1) % 24);
+    }, 95);
+    return () => clearInterval(interval);
+  }, [radarSearching]);
 
   const cliNorm = normalizarYValidarCoordenadas(
     coordsCliente?.latitude ?? solicitud?.latitud_servicio,
@@ -298,6 +313,32 @@ export default function BeautyFlashMapView({
         showsMyLocationButton={false}
         showsCompass
       >
+        {/* Ondas concéntricas de radar alrededor de la ubicación real del cliente durante la espera */}
+        {radarSearching && cliNorm.valida && (
+          <>
+            <Circle
+              center={{ latitude: latCli, longitude: lngCli }}
+              radius={140 + radarPhase * 55}
+              strokeColor={`rgba(45, 90, 76, ${Math.max(0.08, 0.55 - radarPhase * 0.02)})`}
+              fillColor={`rgba(45, 90, 76, ${Math.max(0.02, 0.16 - radarPhase * 0.006)})`}
+              strokeWidth={2}
+            />
+            <Circle
+              center={{ latitude: latCli, longitude: lngCli }}
+              radius={140 + ((radarPhase + 12) % 24) * 55}
+              strokeColor={`rgba(197, 155, 95, ${Math.max(
+                0.06,
+                0.48 - ((radarPhase + 12) % 24) * 0.018
+              )})`}
+              fillColor={`rgba(197, 155, 95, ${Math.max(
+                0.01,
+                0.12 - ((radarPhase + 12) % 24) * 0.0045
+              )})`}
+              strokeWidth={1.5}
+            />
+          </>
+        )}
+
         {/* Marcador Destino / Cliente */}
         <Marker
           coordinate={{ latitude: latCli, longitude: lngCli }}
@@ -308,6 +349,50 @@ export default function BeautyFlashMapView({
             <AppIcon name="home" size={14} color="#FFFFFF" filled />
           </View>
         </Marker>
+
+        {/* Marcador del profesional inicial durante la espera (solo si tiene coordenadas reales) */}
+        {radarSearching && !mostrarRuta && hasProCoords && (
+          <Marker
+            coordinate={{ latitude: targetLatPro, longitude: targetLngPro }}
+            title={solicitud?.profesional_nombre || 'Profesional seleccionado'}
+            description="Esperando confirmación de tu solicitud"
+          >
+            <View style={[styles.proPin, { backgroundColor: colors.primary }]}>
+              <AppIcon name="clock" size={13} color="#FFFFFF" />
+            </View>
+          </Marker>
+        )}
+
+        {/* Marcadores reales de profesionales alternativos recomendados (máximo 6, nunca ficticios) */}
+        {radarSearching &&
+          !mostrarRuta &&
+          (alternativeMarkers || [])
+            .filter(
+              (p) =>
+                p &&
+                p.tiene_coordenadas &&
+                Number.isFinite(Number(p.latitud)) &&
+                Number.isFinite(Number(p.longitud))
+            )
+            .slice(0, 6)
+            .map((alt) => (
+              <Marker
+                key={`alt-${alt.usuario_id || alt.profesional_id}`}
+                coordinate={{
+                  latitude: Number(alt.latitud),
+                  longitude: Number(alt.longitud),
+                }}
+                title={alt.nombre}
+                description={`${alt.especialidad || 'Disponible'}${
+                  alt.distancia_km != null ? ` • ${alt.distancia_km} km` : ''
+                }`}
+                onPress={() => onPressMarker && onPressMarker(alt)}
+              >
+                <View style={[styles.proPin, { backgroundColor: colors.accent }]}>
+                  <AppIcon name="briefcase" size={13} color="#FFFFFF" filled />
+                </View>
+              </Marker>
+            ))}
 
         {/* Marcadores de profesionales cercanos (cuando no hay ruta activa) */}
         {!mostrarRuta &&

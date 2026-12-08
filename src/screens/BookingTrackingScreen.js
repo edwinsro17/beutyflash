@@ -25,11 +25,22 @@ import {
   sincronizarEstadoDesdeSupabase,
   iniciarSeguimientoGPSProfesional,
 } from '../theme/colors';
-import { subscribeBookingTrackingRealtime } from '../services/supabaseRealtime';
+import {
+  subscribeBookingTrackingRealtime,
+  subscribeAlternativeProsRealtime,
+} from '../services/supabaseRealtime';
+import {
+  WAITING_RECOMMENDATION_DELAY_SECONDS,
+  calcularSegundosTranscurridosSolicitud,
+  obtenerProfesionalesAlternativosEspera,
+  cambiarProfesionalEnEspera,
+} from '../services/waitingRecommendationService';
 import { useSupabaseSync } from '../hooks/useSupabaseSync';
 import { useResponsiveLayout } from '../hooks/useResponsiveLayout';
 import AppIcon from '../components/ui/AppIcon';
 import BeautyFlashMapView from '../components/map/BeautyFlashMapView';
+import WaitingRecommendationsPanel from '../components/booking/WaitingRecommendationsPanel';
+import ValidationModal from '../components/ui/ValidationModal';
 import BottomMenu from '../components/BottomMenu';
 
 function obtenerEtiquetaEstadoServicio(activa, { isPro = false, enZonaDestino = false } = {}) {
@@ -77,6 +88,22 @@ export default function BookingTrackingScreen({ navigation }) {
   const [rutaResumen, setRutaResumen] = useState(null);
   const [arrivalPromptVisible, setArrivalPromptVisible] = useState(false);
   const arrivalShownForCodeRef = useRef(null);
+
+  // Estado del sistema inteligente de recomendación durante la espera (>30s)
+  const [segundosEspera, setSegundosEspera] = useState(() =>
+    calcularSegundosTranscurridosSolicitud(obtenerSolicitudActiva())
+  );
+  const [alternativos, setAlternativos] = useState([]);
+  const [cargandoAlternativos, setCargandoAlternativos] = useState(false);
+  const [profesionalAConfirmar, setProfesionalAConfirmar] = useState(null);
+  const [cambiandoPro, setCambiandoPro] = useState(false);
+  const [feedbackModal, setFeedbackModal] = useState({
+    visible: false,
+    variant: 'info',
+    title: '',
+    message: '',
+  });
+  const switchIdempKeyRef = useRef(null);
 
   const refrescar = useCallback(() => {
     const actual = obtenerSolicitudActiva();
@@ -222,6 +249,121 @@ export default function BookingTrackingScreen({ navigation }) {
     !isPro &&
     activa &&
     activa.estado === ESTADOS_SOLICITUD_OFICIALES.PENDIENTE_ACEPTACION_PRO;
+  const mostrarRecomendaciones = Boolean(
+    esperandoAceptacionPro && segundosEspera >= WAITING_RECOMMENDATION_DELAY_SECONDS
+  );
+
+  // Temporizador persistente basado en el `created_at` real de la solicitud (sobrevive a navegación/reinicio)
+  useEffect(() => {
+    if (!esperandoAceptacionPro || !activa) {
+      setSegundosEspera(0);
+      setAlternativos([]);
+      setProfesionalAConfirmar(null);
+      return undefined;
+    }
+
+    const syncElapsed = () => {
+      setSegundosEspera(calcularSegundosTranscurridosSolicitud(activa));
+    };
+    syncElapsed();
+    const timer = setInterval(syncElapsed, 1000);
+    return () => clearInterval(timer);
+  }, [esperandoAceptacionPro, activa?.codigo_reserva, activa?.created_at]);
+
+  // Cargar y refrescar profesionales alternativos reales cuando se cumplen >= 30s
+  const cargarAlternativosReales = useCallback(async () => {
+    if (!esperandoAceptacionPro || !activa?.codigo_reserva) return;
+    setCargandoAlternativos(true);
+    try {
+      const lista = await obtenerProfesionalesAlternativosEspera(activa);
+      setAlternativos(Array.isArray(lista) ? lista : []);
+    } finally {
+      setCargandoAlternativos(false);
+    }
+  }, [esperandoAceptacionPro, activa]);
+
+  useEffect(() => {
+    if (!mostrarRecomendaciones) return undefined;
+    cargarAlternativosReales();
+
+    // Actualizar en tiempo real cuando cambie la disponibilidad o reservas en Supabase
+    let debounceTimer = null;
+    const unsubRealtime = subscribeAlternativeProsRealtime(() => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        cargarAlternativosReales();
+      }, 650);
+    });
+
+    return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      unsubRealtime();
+    };
+  }, [mostrarRecomendaciones, cargarAlternativosReales]);
+
+  const handleVerPerfilAlternativo = useCallback(
+    (alt) => {
+      if (!alt) return;
+      navigation.navigate('ProfessionalProfile', {
+        profesionalId: alt.usuario_id || alt.profesional_id,
+        profesional: alt,
+      });
+    },
+    [navigation]
+  );
+
+  const handleSolicitarCambioPro = useCallback(
+    (alt) => {
+      if (!alt || cambiandoPro) return;
+      switchIdempKeyRef.current = `switch:${activa?.codigo_reserva || 'req'}:${
+        alt.usuario_id || alt.profesional_id
+      }:${Date.now()}`;
+      setProfesionalAConfirmar(alt);
+    },
+    [activa?.codigo_reserva, cambiandoPro]
+  );
+
+  const handleConfirmarCambioPro = useCallback(async () => {
+    if (!profesionalAConfirmar || !activa || cambiandoPro) return;
+    setCambiandoPro(true);
+    try {
+      const res = await cambiarProfesionalEnEspera({
+        solicitudActual: activa,
+        nuevoProfesional: profesionalAConfirmar,
+        idempotencyKey: switchIdempKeyRef.current,
+      });
+
+      setProfesionalAConfirmar(null);
+
+      if (res.exito && res.nueva_solicitud) {
+        setActiva({ ...res.nueva_solicitud });
+        setSegundosEspera(0);
+        setAlternativos([]);
+        setFeedbackModal({
+          visible: true,
+          variant: 'success',
+          title: 'Solicitud actualizada',
+          message: res.mensaje,
+        });
+        sincronizarEstadoDesdeSupabase('cliente').then(refrescar).catch(() => {});
+      } else {
+        setFeedbackModal({
+          visible: true,
+          variant: res.codigo === 'ALREADY_RESPONDED' ? 'info' : 'warning',
+          title:
+            res.codigo === 'ALREADY_RESPONDED'
+              ? 'El profesional ya respondió'
+              : 'No se pudo completar el cambio',
+          message: res.mensaje,
+        });
+        // Refrescar lista de alternativos y estado real de la solicitud original
+        cargarAlternativosReales();
+        sincronizarEstadoDesdeSupabase('cliente').then(refrescar).catch(() => {});
+      }
+    } finally {
+      setCambiandoPro(false);
+    }
+  }, [profesionalAConfirmar, activa, cambiandoPro, refrescar, cargarAlternativosReales]);
   const esperandoConfirmacionCliente =
     activa &&
     (activa.estado === ESTADOS_SOLICITUD_OFICIALES.ACEPTADA_POR_PRO ||
@@ -321,6 +463,13 @@ export default function BookingTrackingScreen({ navigation }) {
           }}
           solicitud={activa}
           gpsSignalLost={gpsSignalLost}
+          radarSearching={Boolean(esperandoAceptacionPro)}
+          alternativeMarkers={mostrarRecomendaciones ? alternativos : []}
+          onPressMarker={(alt) => {
+            if (mostrarRecomendaciones && alt?.usuario_id) {
+              handleSolicitarCambioPro(alt);
+            }
+          }}
           onRouteCalculated={setRutaResumen}
           fullScreen
         />
@@ -357,48 +506,26 @@ export default function BookingTrackingScreen({ navigation }) {
           ]}
         >
           {esperandoAceptacionPro ? (
-            <View style={styles.searchingCard}>
-              <View style={styles.searchingTop}>
-                <View style={styles.radarCircle}>
-                  <ActivityIndicator color="#FFFFFF" size="small" />
-                </View>
-                <View style={{ flex: 1, marginLeft: 12 }}>
-                  <Text style={styles.searchingTitle} numberOfLines={1}>
-                    Solicitud enviada a {personaNombre}
-                  </Text>
-                  <Text style={styles.searchingSub}>
-                    Pendiente de aceptación para {activa?.servicio_nombre || 'tu servicio'} (
-                    {activa?.fecha_programada || 'Hoy'} • {activa?.hora_programada || 'Programada'}).
-                  </Text>
-                </View>
-              </View>
-
-              <View style={styles.searchingMeta}>
-                <Text style={styles.searchingMetaText}>
-                  {esDomicilio ? 'A domicilio' : 'En salón'} •{' '}
-                  {formatCOP(activa?.precio_total_cop || 0)}
-                </Text>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                  <TouchableOpacity
-                    style={styles.cancelSearchBtn}
-                    onPress={() =>
-                      navigation.navigate('ChatScreen', { codigo_reserva: activa?.codigo_reserva })
-                    }
-                  >
-                    <Text style={styles.cancelSearchText}>Chat</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={styles.cancelSearchBtn}
-                    onPress={handleCancelarBusqueda}
-                    disabled={cancelando}
-                  >
-                    <Text style={styles.cancelSearchText}>
-                      {cancelando ? 'Cancelando...' : 'Cancelar'}
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-              </View>
-            </View>
+            <WaitingRecommendationsPanel
+              solicitud={activa}
+              personaNombre={personaNombre}
+              esDomicilio={esDomicilio}
+              segundosEspera={segundosEspera}
+              mostrarRecomendaciones={mostrarRecomendaciones}
+              cargandoAlternativos={cargandoAlternativos}
+              alternativos={alternativos}
+              cancelando={cancelando}
+              cambiandoPro={cambiandoPro}
+              profesionalAConfirmar={profesionalAConfirmar}
+              onAbrirChat={() =>
+                navigation.navigate('ChatScreen', { codigo_reserva: activa?.codigo_reserva })
+              }
+              onCancelarSolicitud={handleCancelarBusqueda}
+              onVerPerfil={handleVerPerfilAlternativo}
+              onSolicitarCambio={handleSolicitarCambioPro}
+              onCancelarDialogoCambio={() => setProfesionalAConfirmar(null)}
+              onConfirmarCambio={handleConfirmarCambioPro}
+            />
           ) : (
             <View style={styles.panelWrap}>
               <View style={styles.personCard}>
@@ -581,6 +708,16 @@ export default function BookingTrackingScreen({ navigation }) {
           </View>
         </View>
       </Modal>
+
+      <ValidationModal
+        visible={feedbackModal.visible}
+        variant={feedbackModal.variant}
+        title={feedbackModal.title}
+        message={feedbackModal.message}
+        primaryText="Entendido"
+        onPrimaryPress={() => setFeedbackModal((prev) => ({ ...prev, visible: false }))}
+        onClose={() => setFeedbackModal((prev) => ({ ...prev, visible: false }))}
+      />
 
       <BottomMenu activeTab="Agenda" navigation={navigation} />
     </SafeAreaView>
