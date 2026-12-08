@@ -34,7 +34,7 @@ export default function ProProfileActivatedScreen({ navigation }) {
 
         <Text style={styles.heading}>¡Cuenta Profesional Configurada!</Text>
         <Text style={styles.description}>
-          Hola {pro.nombre_completo}. Tu estudio digital está listo. Recuerda recargar mínimo $10.000 COP en tu billetera para recibir solicitudes.
+          Hola {pro.nombre_completo}. Tu estudio digital está listo para recibir solicitudes de clientes y gestionar tus ganancias desde tu billetera.
         </Text>
 
         <View style={styles.card}>
@@ -59,7 +59,7 @@ export default function ProProfileActivatedScreen({ navigation }) {
           style={styles.secondaryBtn}
           onPress={() => navigation.replace('Billetera')}
         >
-          <Text style={styles.secondaryBtnText}>Ir a Recargar Billetera ($10.000+ COP)</Text>
+          <Text style={styles.secondaryBtnText}>Ir a mi Billetera</Text>
         </TouchableOpacity>
       </ScrollView>
     </SafeAreaView>

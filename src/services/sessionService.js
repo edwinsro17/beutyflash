@@ -13,6 +13,7 @@ import { API_BASE_URL } from '../config/supabaseConfig';
 import { SupabaseRepository } from '../repositories/SupabaseRepository';
 import { sanitizarUrlImagenRemota } from './storageService';
 import { sessionStore } from './sessionStore';
+import { resetearHidratacionNotificacionesEnMemoria } from './notificationService';
 import { useAppStore } from '../store/useAppStore';
 import {
   getSecureItem,
@@ -58,7 +59,7 @@ export function limpiarDatosUsuarioEnMemoria() {
   sessionStore.clientUser = {
     id: null, nombre_completo: '', correo: '', telefono: '', barrio: '',
     direccion_principal: '', foto_perfil_url: null, latitud: null, longitud: null,
-    gps_exacto_activo: false, penalizacion_pendiente_cop: 0,
+    gps_exacto_activo: false, permiso_ubicacion_estado: 'undetermined', penalizacion_pendiente_cop: 0,
   };
   sessionStore.proUser = {
     id: null, usuario_id: null, codigo_profesional: '', nombre_completo: '', nombre_artistico: '',
@@ -78,6 +79,7 @@ export function limpiarDatosUsuarioEnMemoria() {
   sessionStore.notificacionesProfesional = [];
   sessionStore.notificacionesCliente = [];
   sessionStore.historialCompletadas = [];
+  resetearHidratacionNotificacionesEnMemoria();
   useAppStore.getState().resetSessionData();
 }
 

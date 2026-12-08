@@ -17,6 +17,7 @@ import {
   formatCOP,
   ESTADOS_SOLICITUD_OFICIALES,
   obtenerSolicitudActiva,
+  obtenerProfesionalesCercanosParaClientes,
   obtenerServiciosActivosParaClientes,
   obtenerUbicacionExactaGPS,
   sincronizarEstadoDesdeSupabase,
@@ -25,45 +26,40 @@ import { useSupabaseSync } from '../hooks/useSupabaseSync';
 import { useResponsiveLayout } from '../hooks/useResponsiveLayout';
 import BottomMenu from '../components/BottomMenu';
 import EmptyStateCard from '../components/ui/EmptyStateCard';
+import ProfessionalCard from '../components/ui/ProfessionalCard';
 import {
   FadeInView,
   ScalePressable,
   ServiceSkeletonList,
 } from '../components/ui/AnimatedPrimitives';
 
-const PROMO_CARDS = [
-  {
-    id: 'p1',
-    badge: '20% OFF',
-    subtitle: 'GROOMING & BARBERÍA',
-    title: 'Tu primer servicio\na domicilio',
-    categoryId: 'barberia',
-    image: 'https://images.unsplash.com/photo-1585747860715-2ba37e788b70?w=400',
-  },
-  {
-    id: 'p2',
-    badge: 'CURADO',
-    subtitle: 'ESTUDIO & BIENESTAR',
-    title: 'Cabello, uñas y\ncuidado en casa',
-    categoryId: 'unas',
-    image: 'https://images.unsplash.com/photo-1604654894610-df63bc536371?w=400',
-  },
-];
-
 const CATEGORIAS_HOME = [
+  { id: 'todos', label: 'Todos', icon: 'apps', accent: 'sage' },
   { id: 'barberia', label: 'Barbería', icon: 'content-cut', accent: 'sage' },
   { id: 'cabello', label: 'Estilismo', icon: 'hair-dryer', accent: 'bronze' },
   { id: 'unas', label: 'Uñas', icon: 'hand-heart-outline', accent: 'sage' },
   { id: 'maquillaje', label: 'Estética', icon: 'brush', accent: 'bronze' },
+  { id: 'facial', label: 'Facial', icon: 'face-woman-shimmer-outline', accent: 'sage' },
+];
+
+const DISTANCIAS_FILTRO = [
+  { id: null, label: 'Toda distancia' },
+  { id: 5, label: 'Hasta 5 km' },
+  { id: 10, label: 'Hasta 10 km' },
+  { id: 25, label: 'Hasta 25 km' },
 ];
 
 export default function HomeScreen({ navigation }) {
   const layout = useResponsiveLayout();
   const cliente = sessionStore.clientUser;
   const [busqueda, setBusqueda] = useState('');
-  const [activePromo, setActivePromo] = useState(0);
+  const [categoriaSel, setCategoriaSel] = useState('todos');
+  const [distanciaMaxKm, setDistanciaMaxKm] = useState(null);
+  const [soloDisponibles, setSoloDisponibles] = useState(true);
+  const [solicitandoGps, setSolicitandoGps] = useState(false);
   const [cargandoInicial, setCargandoInicial] = useState(
-    (sessionStore.catalogoServicios || []).length === 0
+    (sessionStore.profesionalesCercanos || []).length === 0 &&
+      (sessionStore.catalogoServicios || []).length === 0
   );
   const [refrescando, setRefrescando] = useState(false);
   const [, setTick] = useState(0);
@@ -79,21 +75,54 @@ export default function HomeScreen({ navigation }) {
     obtenerUbicacionExactaGPS('cliente').then(refrescar).catch(() => {});
   }, [refrescar]);
 
+  const handleActivarUbicacion = async () => {
+    if (solicitandoGps) return;
+    setSolicitandoGps(true);
+    try {
+      await obtenerUbicacionExactaGPS('cliente');
+      await sincronizarEstadoDesdeSupabase('cliente');
+      refrescar();
+    } finally {
+      setSolicitandoGps(false);
+    }
+  };
+
   const handleRefresh = async () => {
     setRefrescando(true);
     try {
-      await sincronizarEstadoDesdeSupabase('cliente');
+      await Promise.all([
+        obtenerUbicacionExactaGPS('cliente').catch(() => null),
+        sincronizarEstadoDesdeSupabase('cliente'),
+      ]);
       refrescar();
     } finally {
       setRefrescando(false);
     }
   };
 
+  const clienteTieneGps =
+    cliente.latitud !== null &&
+    cliente.latitud !== undefined &&
+    cliente.longitud !== null &&
+    cliente.longitud !== undefined &&
+    Number.isFinite(Number(cliente.latitud)) &&
+    Number.isFinite(Number(cliente.longitud));
+
   const reservaActiva = obtenerSolicitudActiva();
-  const serviciosActivos = obtenerServiciosActivosParaClientes({ busqueda });
+  const profesionalesCercanos = obtenerProfesionalesCercanosParaClientes({
+    busqueda,
+    categoria: categoriaSel,
+    distanciaMaxKm: clienteTieneGps ? distanciaMaxKm : null,
+    soloDisponibles,
+  });
+  const serviciosActivos = obtenerServiciosActivosParaClientes({
+    categoria: categoriaSel,
+    busqueda,
+  });
+
   const notificaciones = sessionStore.notificacionesCliente || [];
   const noLeidas = notificaciones.filter((n) => !n.leida).length;
-  const primerNombre = cliente.nombre_completo?.split(' ')[0] || 'Bienvenido';
+  const primerNombre = cliente.nombre_completo?.split(' ')[0] || 'Cliente';
 
   return (
     <SafeAreaView className="flex-1 bg-alabaster" edges={['top', 'left', 'right']}>
@@ -114,7 +143,7 @@ export default function HomeScreen({ navigation }) {
           />
         }
       >
-        {/* Header Editorial */}
+        {/* Header con ubicación real del cliente */}
         <View className="flex-row items-center justify-between mb-4">
           <ScalePressable
             onPress={() => navigation.navigate('Profile')}
@@ -131,12 +160,21 @@ export default function HomeScreen({ navigation }) {
               </View>
             )}
             <View className="flex-1 min-w-0">
-              <Text
-                className="text-[11px] font-semibold tracking-wider uppercase text-stone"
-                numberOfLines={1}
-              >
-                {cliente.barrio || 'Cali, Colombia'}
-              </Text>
+              <View className="flex-row items-center gap-1">
+                <Feather
+                  name="map-pin"
+                  size={11}
+                  color={clienteTieneGps ? colors.accent : colors.textMuted}
+                />
+                <Text
+                  className="text-[11px] font-semibold tracking-wider uppercase text-stone"
+                  numberOfLines={1}
+                >
+                  {cliente.barrio ||
+                    cliente.direccion_principal ||
+                    (clienteTieneGps ? 'Ubicación GPS activa' : 'Ubicación sin configurar')}
+                </Text>
+              </View>
               <Text
                 className="text-[18px] font-bold text-charcoal tracking-tight"
                 numberOfLines={1}
@@ -157,17 +195,48 @@ export default function HomeScreen({ navigation }) {
           </ScalePressable>
         </View>
 
-        {/* Buscador minimalista */}
-        <View className="flex-row items-center bg-surface border border-hairline rounded-2xl px-4 h-12 mb-5">
+        {/* Aviso si el cliente aún no ha otorgado coordenadas GPS */}
+        {!clienteTieneGps ? (
+          <View className="flex-row items-center justify-between bg-surface border border-hairline rounded-2xl p-3.5 mb-4">
+            <View className="flex-row items-center gap-2.5 flex-1 mr-3">
+              <View className="w-8 h-8 rounded-xl bg-sage-soft items-center justify-center">
+                <Feather name="navigation" size={15} color={colors.accent} />
+              </View>
+              <View className="flex-1">
+                <Text className="text-[12.5px] font-bold text-charcoal">
+                  Activa tu ubicación actual
+                </Text>
+                <Text className="text-[11.5px] text-stone">
+                  Permite calcular la distancia real a los profesionales cercanos.
+                </Text>
+              </View>
+            </View>
+            <ScalePressable
+              onPress={handleActivarUbicacion}
+              className="bg-charcoal px-3 py-2 rounded-xl"
+            >
+              <Text className="text-[11.5px] font-semibold text-white">
+                {solicitandoGps ? 'Ubicando...' : 'Activar'}
+              </Text>
+            </ScalePressable>
+          </View>
+        ) : null}
+
+        {/* Buscador unificado de profesionales y servicios */}
+        <View className="flex-row items-center bg-surface border border-hairline rounded-2xl px-4 h-12 mb-4">
           <Feather name="search" size={17} color={colors.textGray} />
           <TextInput
             className="flex-1 text-[14.5px] text-charcoal ml-2.5"
             value={busqueda}
             onChangeText={setBusqueda}
             onSubmitEditing={() =>
-              navigation.navigate('AllCategories', { initialSearch: busqueda })
+              navigation.navigate('AllCategories', {
+                initialView: 'profesionales',
+                initialSearch: busqueda,
+                categoryId: categoriaSel,
+              })
             }
-            placeholder="Buscar corte, barba, uñas o cuidado..."
+            placeholder="Buscar profesional, especialidad o servicio..."
             placeholderTextColor={colors.textMuted}
             returnKeyType="search"
           />
@@ -195,7 +264,9 @@ export default function HomeScreen({ navigation }) {
                     codigo_reserva: reservaActiva.codigo_reserva,
                   });
                 } else {
-                  navigation.navigate('Agenda');
+                  navigation.navigate('BookingTracking', {
+                    codigo_reserva: reservaActiva.codigo_reserva,
+                  });
                 }
               }}
               className="flex-row items-center bg-charcoal rounded-2xl p-4"
@@ -208,7 +279,7 @@ export default function HomeScreen({ navigation }) {
                       ? 'Servicio en proceso'
                       : reservaActiva.estado === ESTADOS_SOLICITUD_OFICIALES.FINALIZADA
                       ? 'Pendiente de pago'
-                      : 'Reserva activa'}
+                      : 'Solicitud activa'}
                   </Text>
                 </View>
                 <Text className="text-[15.5px] font-bold text-white" numberOfLines={1}>
@@ -219,224 +290,266 @@ export default function HomeScreen({ navigation }) {
                 </Text>
               </View>
               <View className="bg-surface px-3.5 py-2 rounded-full">
-                <Text className="text-[12px] font-bold text-charcoal">Ver</Text>
+                <Text className="text-[12px] font-bold text-charcoal">Seguimiento</Text>
               </View>
             </ScalePressable>
           </FadeInView>
         ) : null}
 
-        {/* Carrusel Editorial con indicadores dinámicos y ancho 100% adaptable */}
+        {/* Filtro por Categoría */}
         <ScrollView
           horizontal
-          pagingEnabled={false}
-          snapToInterval={layout.promoCardSnap}
-          decelerationRate="fast"
           showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{ paddingRight: 4 }}
-          onScroll={(e) => {
-            const x = e.nativeEvent.contentOffset.x;
-            const idx = Math.round(x / Math.max(layout.promoCardSnap, 1));
-            if (idx >= 0 && idx < PROMO_CARDS.length && idx !== activePromo) {
-              setActivePromo(idx);
-            }
-          }}
-          scrollEventThrottle={32}
-          className="mb-3"
+          contentContainerStyle={{ gap: 8, paddingBottom: 12 }}
         >
-          {PROMO_CARDS.map((card, cardIdx) => {
-            const promoImgWidth = Math.round(layout.promoCardWidth * 0.38);
-            const promoHeight = layout.isSmallPhone ? 142 : 154;
+          {CATEGORIAS_HOME.map((cat) => {
+            const active = categoriaSel === cat.id;
             return (
               <ScalePressable
-                key={card.id}
-                onPress={() =>
-                  navigation.navigate('AllCategories', { categoryId: card.categoryId })
-                }
-                style={{
-                  width: layout.promoCardWidth,
-                  height: promoHeight,
-                  marginRight: cardIdx < PROMO_CARDS.length - 1 ? 12 : 0,
-                }}
-                className="rounded-2xl bg-charcoal flex-row overflow-hidden"
+                key={cat.id}
+                onPress={() => setCategoriaSel(cat.id)}
+                className={`flex-row items-center gap-1.5 px-3.5 py-2 rounded-full border ${
+                  active ? 'bg-charcoal border-charcoal' : 'bg-surface border-hairline'
+                }`}
               >
-                <View className="flex-1 p-3.5 justify-between">
-                  <View className="self-start bg-bronze/20 border border-bronze/40 px-2.5 py-0.5 rounded-full">
-                    <Text className="text-[10px] font-bold tracking-wider text-bronze">
-                      {card.badge}
-                    </Text>
-                  </View>
-                  <View>
-                    <Text
-                      className="text-[9.5px] font-semibold tracking-widest text-white/65 uppercase mb-0.5"
-                      numberOfLines={1}
-                    >
-                      {card.subtitle}
-                    </Text>
-                    <Text
-                      style={{ fontSize: layout.rf(15.5), lineHeight: layout.rf(20) }}
-                      className="font-bold text-white"
-                      numberOfLines={2}
-                    >
-                      {card.title}
-                    </Text>
-                  </View>
-                  <View className="flex-row items-center gap-1">
-                    <Text className="text-[12px] font-semibold text-white">Explorar</Text>
-                    <Feather name="arrow-right" size={13} color="#FFFFFF" />
-                  </View>
-                </View>
-                <Image
-                  source={{ uri: card.image }}
-                  style={{ width: promoImgWidth, height: '100%' }}
-                  resizeMode="cover"
+                <MaterialCommunityIcons
+                  name={cat.icon}
+                  size={15}
+                  color={active ? '#FFFFFF' : colors.textDark}
                 />
+                <Text
+                  className={`text-[12.5px] font-semibold ${
+                    active ? 'text-white' : 'text-charcoal'
+                  }`}
+                >
+                  {cat.label}
+                </Text>
               </ScalePressable>
             );
           })}
         </ScrollView>
 
-        <View className="flex-row justify-center gap-1.5 mb-6">
-          {PROMO_CARDS.map((c, idx) => (
+        {/* Filtros de Disponibilidad y Distancia Real */}
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={{ gap: 8, paddingBottom: 18 }}
+        >
+          <ScalePressable
+            onPress={() => setSoloDisponibles((prev) => !prev)}
+            className={`flex-row items-center gap-1.5 px-3 py-1.5 rounded-xl border ${
+              soloDisponibles ? 'bg-sage border-sage' : 'bg-surface border-hairline'
+            }`}
+          >
             <View
-              key={c.id}
-              className={`h-1.5 rounded-full ${
-                idx === activePromo ? 'w-6 bg-charcoal' : 'w-1.5 bg-hairline'
+              className={`w-1.5 h-1.5 rounded-full ${
+                soloDisponibles ? 'bg-white' : 'bg-sage'
               }`}
             />
-          ))}
-        </View>
-
-        {/* Categorías Unisex */}
-        <View className="flex-row justify-between items-center mb-3">
-          <Text className="text-[18px] font-bold text-charcoal tracking-tight">Categorías</Text>
-          <TouchableOpacity onPress={() => navigation.navigate('AllCategories')}>
-            <Text className="text-[12.5px] font-semibold text-sage">Ver todas</Text>
-          </TouchableOpacity>
-        </View>
-
-        <View
-          style={{
-            flexDirection: 'row',
-            flexWrap: layout.width < 340 ? 'wrap' : 'nowrap',
-            gap: layout.isSmallPhone ? 8 : 10,
-            marginBottom: 24,
-          }}
-        >
-          {CATEGORIAS_HOME.map((cat) => (
-            <ScalePressable
-              key={cat.id}
-              onPress={() => navigation.navigate('AllCategories', { categoryId: cat.id })}
-              style={layout.width < 340 ? { width: '48%' } : { flex: 1 }}
-              className="bg-surface border border-hairline rounded-2xl py-3.5 px-1.5 items-center justify-center"
+            <Text
+              className={`text-[11.5px] font-semibold ${
+                soloDisponibles ? 'text-white' : 'text-charcoal'
+              }`}
             >
-              <View
-                className={`w-10 h-10 rounded-xl items-center justify-center mb-2 ${
-                  cat.accent === 'sage' ? 'bg-sage-soft' : 'bg-bronze-soft'
-                }`}
-              >
-                <MaterialCommunityIcons
-                  name={cat.icon}
-                  size={20}
-                  color={cat.accent === 'sage' ? colors.accent : colors.bronze}
-                />
-              </View>
-              <Text
-                className="text-[11.5px] font-semibold text-charcoal text-center"
-                numberOfLines={1}
-                adjustsFontSizeToFit
-                minimumFontScale={0.82}
-              >
-                {cat.label}
-              </Text>
-            </ScalePressable>
-          ))}
-        </View>
+              Disponibles
+            </Text>
+          </ScalePressable>
 
-        {/* Servicios destacados */}
+          {clienteTieneGps
+            ? DISTANCIAS_FILTRO.map((d) => {
+                const active = distanciaMaxKm === d.id;
+                return (
+                  <ScalePressable
+                    key={String(d.id)}
+                    onPress={() => setDistanciaMaxKm(d.id)}
+                    className={`px-3 py-1.5 rounded-xl border ${
+                      active ? 'bg-charcoal border-charcoal' : 'bg-surface border-hairline'
+                    }`}
+                  >
+                    <Text
+                      className={`text-[11.5px] font-semibold ${
+                        active ? 'text-white' : 'text-stone'
+                      }`}
+                    >
+                      {d.label}
+                    </Text>
+                  </ScalePressable>
+                );
+              })
+            : null}
+        </ScrollView>
+
+        {/* SECCIÓN PRINCIPAL: Profesionales cercanos */}
         <View className="flex-row justify-between items-center mb-3">
-          <Text className="text-[18px] font-bold text-charcoal tracking-tight">
-            Servicios destacados
-          </Text>
-          <TouchableOpacity onPress={() => navigation.navigate('AllCategories')}>
-            <Text className="text-[12.5px] font-semibold text-sage">Ver catálogo</Text>
+          <View>
+            <Text className="text-[18px] font-bold text-charcoal tracking-tight">
+              Profesionales cercanos
+            </Text>
+            <Text className="text-[12px] text-stone">
+              {profesionalesCercanos.length}{' '}
+              {profesionalesCercanos.length === 1
+                ? 'profesional encontrado'
+                : 'profesionales encontrados'}
+            </Text>
+          </View>
+          <TouchableOpacity
+            onPress={() =>
+              navigation.navigate('AllCategories', {
+                initialView: 'profesionales',
+                categoryId: categoriaSel,
+                initialSearch: busqueda,
+              })
+            }
+          >
+            <Text className="text-[12.5px] font-semibold text-sage">Explorar más</Text>
           </TouchableOpacity>
         </View>
 
         {cargandoInicial ? (
           <ServiceSkeletonList count={3} />
-        ) : serviciosActivos.length === 0 ? (
+        ) : profesionalesCercanos.length === 0 ? (
           <EmptyStateCard
-            icon="scissors"
-            title="Sin servicios disponibles"
+            icon="users"
+            title="No hay profesionales disponibles"
             subtitle={
-              busqueda
-                ? `No encontramos resultados para "${busqueda}". Intenta con otra búsqueda.`
-                : 'Aún no hay servicios activos publicados. Desliza hacia abajo para actualizar.'
+              busqueda || categoriaSel !== 'todos' || distanciaMaxKm || soloDisponibles
+                ? 'No encontramos profesionales registrados con los filtros seleccionados. Ajusta la distancia, categoría o disponibilidad.'
+                : 'Aún no hay profesionales registrados disponibles cerca de tu ubicación.'
             }
-            actionLabel={busqueda ? 'Limpiar búsqueda' : null}
-            onAction={busqueda ? () => setBusqueda('') : null}
+            actionLabel={
+              busqueda || categoriaSel !== 'todos' || distanciaMaxKm || soloDisponibles
+                ? 'Restablecer filtros'
+                : null
+            }
+            onAction={
+              busqueda || categoriaSel !== 'todos' || distanciaMaxKm || soloDisponibles
+                ? () => {
+                    setBusqueda('');
+                    setCategoriaSel('todos');
+                    setDistanciaMaxKm(null);
+                    setSoloDisponibles(false);
+                  }
+                : null
+            }
           />
         ) : (
-          <View style={layout.gridStyle}>
-            {serviciosActivos.slice(0, 6).map((srv, idx) => {
-              const thumbSize = layout.isSmallPhone ? 64 : 74;
-              return (
-                <FadeInView
-                  key={srv.id}
-                  delay={idx * 50}
-                  style={layout.isTablet ? { width: '48.8%' } : { width: '100%' }}
-                >
-                  <ScalePressable
-                    onPress={() => navigation.navigate('ServiceDetail', { servicio: srv })}
-                    className="flex-row items-center bg-surface border border-hairline rounded-2xl p-3.5 mb-3"
-                  >
-                    <Image
-                      source={{
-                        uri:
-                          srv.image ||
-                          'https://images.unsplash.com/photo-1585747860715-2ba37e788b70?w=400',
-                      }}
-                      style={{ width: thumbSize, height: thumbSize }}
-                      className="rounded-xl bg-surface-muted"
-                    />
-                    <View className="flex-1 ml-3">
-                      <View className="flex-row items-center justify-between gap-2">
-                        <Text
-                          className="flex-1 text-[15px] font-bold text-charcoal tracking-tight"
-                          numberOfLines={1}
-                        >
-                          {srv.title}
-                        </Text>
-                        <View className="flex-row items-center gap-1 bg-bronze-soft px-2 py-0.5 rounded-full">
-                          <Feather name="star" size={10} color={colors.bronze} />
-                          <Text className="text-[10.5px] font-bold text-charcoal">
-                            {srv.proRating || '5.0'}
-                          </Text>
-                        </View>
-                      </View>
-
-                      <Text className="text-[12px] text-stone mt-0.5" numberOfLines={1}>
-                        {srv.proName || 'Especialista'} • {srv.duration || '45 min'}
-                      </Text>
-
-                      <View className="flex-row items-center justify-between gap-2 mt-2.5">
-                        <Text
-                          className="text-[15px] font-bold text-charcoal flex-shrink"
-                          numberOfLines={1}
-                        >
-                          {formatCOP(srv.priceCop)}
-                        </Text>
-                        <View className="bg-charcoal px-3 py-1.5 rounded-full">
-                          <Text className="text-[11.5px] font-semibold text-white">Reservar</Text>
-                        </View>
-                      </View>
-                    </View>
-                  </ScalePressable>
-                </FadeInView>
-              );
-            })}
+          <View style={layout.gridStyle} className="mb-4">
+            {profesionalesCercanos.slice(0, 8).map((pro, idx) => (
+              <FadeInView
+                key={pro.id}
+                delay={Math.min(idx * 45, 220)}
+                style={layout.isTablet ? { width: '48.8%' } : { width: '100%' }}
+              >
+                <ProfessionalCard
+                  pro={pro}
+                  onPress={() =>
+                    navigation.navigate('ProfessionalProfile', {
+                      profesionalId: pro.usuario_id,
+                      profesional: pro,
+                    })
+                  }
+                />
+              </FadeInView>
+            ))}
           </View>
         )}
+
+        {/* SECCIÓN SECUNDARIA: Servicios publicados reales */}
+        {serviciosActivos.length > 0 ? (
+          <>
+            <View className="flex-row justify-between items-center mt-2 mb-3">
+              <Text className="text-[17.5px] font-bold text-charcoal tracking-tight">
+                Servicios publicados
+              </Text>
+              <TouchableOpacity
+                onPress={() =>
+                  navigation.navigate('AllCategories', {
+                    initialView: 'servicios',
+                    categoryId: categoriaSel,
+                  })
+                }
+              >
+                <Text className="text-[12.5px] font-semibold text-sage">Ver todos</Text>
+              </TouchableOpacity>
+            </View>
+
+            <View style={layout.gridStyle}>
+              {serviciosActivos.slice(0, 6).map((srv, idx) => {
+                const thumbSize = layout.isSmallPhone ? 64 : 74;
+                return (
+                  <FadeInView
+                    key={srv.id}
+                    delay={idx * 45}
+                    style={layout.isTablet ? { width: '48.8%' } : { width: '100%' }}
+                  >
+                    <ScalePressable
+                      onPress={() =>
+                        srv.profesional_id
+                          ? navigation.navigate('ProfessionalProfile', {
+                              profesionalId: srv.profesional_id,
+                            })
+                          : navigation.navigate('ServiceDetail', { servicio: srv })
+                      }
+                      className="flex-row items-center bg-surface border border-hairline rounded-2xl p-3.5 mb-3"
+                    >
+                      {srv.image ? (
+                        <Image
+                          source={{ uri: srv.image }}
+                          style={{ width: thumbSize, height: thumbSize }}
+                          className="rounded-xl bg-surface-muted"
+                        />
+                      ) : (
+                        <View
+                          style={{ width: thumbSize, height: thumbSize }}
+                          className="rounded-xl bg-alabaster border border-hairline items-center justify-center"
+                        >
+                          <Feather name="scissors" size={22} color={colors.textDark} />
+                        </View>
+                      )}
+                      <View className="flex-1 ml-3">
+                        <View className="flex-row items-center justify-between gap-2">
+                          <Text
+                            className="flex-1 text-[15px] font-bold text-charcoal tracking-tight"
+                            numberOfLines={1}
+                          >
+                            {srv.title}
+                          </Text>
+                          {srv.proRating ? (
+                            <View className="flex-row items-center gap-1 bg-bronze-soft px-2 py-0.5 rounded-full">
+                              <Feather name="star" size={10} color={colors.bronze} />
+                              <Text className="text-[10.5px] font-bold text-charcoal">
+                                {srv.proRating}
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
+
+                        <Text className="text-[12px] text-stone mt-0.5" numberOfLines={1}>
+                          {srv.proName || 'Profesional'}
+                          {srv.duration ? ` • ${srv.duration}` : ''}
+                        </Text>
+
+                        <View className="flex-row items-center justify-between gap-2 mt-2.5">
+                          <Text
+                            className="text-[15px] font-bold text-charcoal flex-shrink"
+                            numberOfLines={1}
+                          >
+                            {formatCOP(srv.priceCop)}
+                          </Text>
+                          <View className="bg-charcoal px-3 py-1.5 rounded-full">
+                            <Text className="text-[11.5px] font-semibold text-white">
+                              Ver perfil
+                            </Text>
+                          </View>
+                        </View>
+                      </View>
+                    </ScalePressable>
+                  </FadeInView>
+                );
+              })}
+            </View>
+          </>
+        ) : null}
       </ScrollView>
 
       <BottomMenu activeTab="Inicio" navigation={navigation} />

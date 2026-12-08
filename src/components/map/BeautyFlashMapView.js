@@ -1,17 +1,25 @@
 /**
  * Archivo: src/components/map/BeautyFlashMapView.js
- * Módulo 6: Componente UI dedicado al Mapa Real de Google Maps (`react-native-maps`) con:
- * - Seguimiento dinámico en tiempo real e interpolación suave del marcador del profesional
- * - Evita saltos bruscos cuando llegan nuevas coordenadas GPS
- * - Trazado de ruta (`Polyline`), distancia restante, tiempo estimado de llegada y estado de llegada
+ * Mapa Real de Google Maps (`react-native-maps`) con trazado real por calles y carreteras:
+ * - Consulta Google Directions API (con respaldo vial OSRM) decodificando la geometría calle por calle.
+ * - NUNCA dibuja una línea recta diagonal simulando una ruta.
+ * - Evita recargas/reinicios constantes: recalcula únicamente si el profesional se desvía > 55m de la ruta
+ *   o si cambia el servicio/destino, manteniendo la cámara estable.
+ * - Diferencia claramente el marcador del profesional y del cliente, y muestra distancia real + ETA vial.
  */
-import React, { useRef, useEffect, useState } from 'react';
+import React, { useRef, useEffect, useState, useCallback } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, ActivityIndicator } from 'react-native';
 import MapView, { Marker, Polyline, PROVIDER_GOOGLE } from 'react-native-maps';
-import { Feather } from '@expo/vector-icons';
 import { colors } from '../../theme/palette';
 import { ESTADOS_SOLICITUD_OFICIALES } from '../../patterns/RequestStateFactory';
-import { calcularRutaYDistanciaReal } from '../../patterns/DistanceStrategy';
+import {
+  normalizarYValidarCoordenadas,
+  calcularRutaYDistanciaReal,
+  calcularDistanciaMinimaARutaMetros,
+  calcularDistanciaMetros,
+  recortarRutaDesdePosicionActual,
+} from '../../patterns/DistanceStrategy';
+import AppIcon from '../ui/AppIcon';
 
 export default function BeautyFlashMapView({
   coordsCliente = null,
@@ -19,71 +27,176 @@ export default function BeautyFlashMapView({
   solicitud = null,
   fullScreen = false,
   height = 280,
+  gpsSignalLost = false,
   onPressMarker = null,
+  onRouteCalculated = null,
 }) {
   const mapRef = useRef(null);
+  const fittedBookingRef = useRef(null);
+  const lastRouteOriginRef = useRef(null);
+  const activeRouteCoordsRef = useRef([]);
+
   const [rutaCoords, setRutaCoords] = useState([]);
+  const [routeVersion, setRouteVersion] = useState(0);
+  const [rutaMeta, setRutaMeta] = useState(null);
   const [cargandoRuta, setCargandoRuta] = useState(false);
 
-  const latCli = Number(coordsCliente?.latitude || solicitud?.latitud_servicio || 3.4516);
-  const lngCli = Number(coordsCliente?.longitude || solicitud?.longitud_servicio || -76.5320);
-  const targetLatPro = Number(
-    solicitud?.latitud_profesional || solicitud?.latitud_origen_pro || latCli
+  const cliNorm = normalizarYValidarCoordenadas(
+    coordsCliente?.latitude ?? solicitud?.latitud_servicio,
+    coordsCliente?.longitude ?? solicitud?.longitud_servicio
   );
-  const targetLngPro = Number(
-    solicitud?.longitud_profesional || solicitud?.longitud_origen_pro || lngCli
+  const proNorm = normalizarYValidarCoordenadas(
+    solicitud?.latitud_profesional ?? solicitud?.latitud_origen_pro,
+    solicitud?.longitud_profesional ?? solicitud?.longitud_origen_pro
   );
 
-  // Estado interpolado para animar suavemente el desplazamiento del marcador del profesional (Módulo 6.2)
+  const latCli = cliNorm.valida ? cliNorm.latitud : 3.4516;
+  const lngCli = cliNorm.valida ? cliNorm.longitud : -76.532;
+  const hasProCoords = proNorm.valida;
+  const targetLatPro = hasProCoords ? proNorm.latitud : latCli;
+  const targetLngPro = hasProCoords ? proNorm.longitud : lngCli;
+
+  // Interpolación fluida del marcador del profesional sin saltos bruscos ni bloqueos por closure
+  const animatedCoordRef = useRef({
+    latitude: targetLatPro,
+    longitude: targetLngPro,
+  });
   const [animatedProCoord, setAnimatedProCoord] = useState({
     latitude: targetLatPro,
     longitude: targetLngPro,
   });
 
   useEffect(() => {
-    const startLat = animatedProCoord.latitude;
-    const startLng = animatedProCoord.longitude;
+    if (!hasProCoords) return;
+    const startLat = animatedCoordRef.current.latitude;
+    const startLng = animatedCoordRef.current.longitude;
     const dLat = targetLatPro - startLat;
     const dLng = targetLngPro - startLng;
 
-    if (Math.abs(dLat) < 0.00001 && Math.abs(dLng) < 0.00001) {
+    if (Math.abs(dLat) < 0.000005 && Math.abs(dLng) < 0.000005) {
+      return;
+    }
+
+    // Si es un salto inicial muy grande (> 25km, p.ej. primera carga), posicionar directo sin volar el pin
+    if (Math.abs(dLat) > 0.25 || Math.abs(dLng) > 0.25) {
+      const next = { latitude: targetLatPro, longitude: targetLngPro };
+      animatedCoordRef.current = next;
+      setAnimatedProCoord(next);
       return;
     }
 
     let step = 0;
-    const totalSteps = 8;
+    const totalSteps = 10;
     const timer = setInterval(() => {
       step += 1;
       const t = step / totalSteps;
-      // Ease-out quad para movimiento fluido sin saltos bruscos
       const ease = t * (2 - t);
-      setAnimatedProCoord({
+      const next = {
         latitude: Number((startLat + dLat * ease).toFixed(6)),
         longitude: Number((startLng + dLng * ease).toFixed(6)),
-      });
-      if (step >= totalSteps) {
-        clearInterval(timer);
-      }
-    }, 60);
+      };
+      animatedCoordRef.current = next;
+      setAnimatedProCoord(next);
+      if (step >= totalSteps) clearInterval(timer);
+    }, 55);
 
     return () => clearInterval(timer);
-  }, [targetLatPro, targetLngPro]);
+  }, [hasProCoords, targetLatPro, targetLngPro]);
 
-  const mostrarRuta =
+  const mostrarRuta = Boolean(
     solicitud &&
-    [
-      ESTADOS_SOLICITUD_OFICIALES.CONFIRMADA_POR_CLIENTE,
-      ESTADOS_SOLICITUD_OFICIALES.EN_CAMINO,
-      ESTADOS_SOLICITUD_OFICIALES.EN_SERVICIO,
-    ].includes(solicitud.estado);
+      solicitud.modalidad !== 'local' &&
+      hasProCoords &&
+      cliNorm.valida &&
+      [
+        ESTADOS_SOLICITUD_OFICIALES.ACEPTADA_POR_PRO,
+        ESTADOS_SOLICITUD_OFICIALES.PENDIENTE_CONFIRMACION_CLIENTE,
+        ESTADOS_SOLICITUD_OFICIALES.CONFIRMADA_POR_CLIENTE,
+        ESTADOS_SOLICITUD_OFICIALES.EN_CAMINO,
+        ESTADOS_SOLICITUD_OFICIALES.EN_SERVICIO,
+      ].includes(solicitud.estado)
+  );
+
+  const encuadrarRutaEnMapa = useCallback(
+    (coordsList) => {
+      if (!mapRef.current) return;
+      const pts =
+        Array.isArray(coordsList) && coordsList.length > 1
+          ? coordsList
+          : [
+              { latitude: targetLatPro, longitude: targetLngPro },
+              { latitude: latCli, longitude: lngCli },
+            ];
+      try {
+        mapRef.current.fitToCoordinates(pts, {
+          edgePadding: {
+            top: fullScreen ? 110 : 48,
+            right: 48,
+            bottom: fullScreen ? 230 : 54,
+            left: 48,
+          },
+          animated: true,
+        });
+      } catch (_e) {}
+    },
+    [fullScreen, latCli, lngCli, targetLatPro, targetLngPro]
+  );
 
   useEffect(() => {
     let activo = true;
-    async function cargarGeometriaRuta() {
+
+    async function cargarGeometriaRutaReal() {
       if (!mostrarRuta) {
+        activeRouteCoordsRef.current = [];
+        lastRouteOriginRef.current = null;
         setRutaCoords([]);
+        setRutaMeta(null);
         return;
       }
+
+      const bookingKey = `${solicitud?.codigo_reserva || 'active'}:${solicitud?.estado || ''}:${latCli}:${lngCli}`;
+      const existingCoords = activeRouteCoordsRef.current;
+
+      // Evaluar si el profesional sigue sobre la ruta trazada para evitar recargas constantes
+      if (
+        existingCoords.length > 1 &&
+        lastRouteOriginRef.current?.bookingKey === bookingKey
+      ) {
+        const desvioMetros = calcularDistanciaMinimaARutaMetros(
+          { latitude: targetLatPro, longitude: targetLngPro },
+          existingCoords
+        );
+        // Si sigue sobre la vía (<= 45m), recortar tramo ya recorrido y actualizar distancia restante sin redibujar de cero
+        if (desvioMetros <= 45) {
+          const recortada = recortarRutaDesdePosicionActual(
+            { latitude: targetLatPro, longitude: targetLngPro },
+            existingCoords
+          );
+          if (recortada.length >= 2) {
+            setRutaCoords(recortada);
+            setRouteVersion((v) => v + 1);
+          }
+          const distRestM = calcularDistanciaMetros(targetLatPro, targetLngPro, latCli, lngCli);
+          if (distRestM !== null) {
+            const distKm = Number((distRestM / 1000).toFixed(2));
+            const etaMin = Math.max(1, Math.round((distRestM / 1000 / 26) * 60));
+            setRutaMeta((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    distancia_metros: distRestM,
+                    distancia_km: distKm,
+                    distancia_texto: distRestM < 300 ? `${distRestM} m` : `${distKm} km`,
+                    eta_minutos: etaMin,
+                    tiempo_texto: distRestM <= 85 ? 'Llegando' : `${etaMin} min`,
+                  }
+                : prev
+            );
+          }
+          return;
+        }
+      }
+
       setCargandoRuta(true);
       const info = await calcularRutaYDistanciaReal({
         latProfesional: targetLatPro,
@@ -91,30 +204,65 @@ export default function BeautyFlashMapView({
         latCliente: latCli,
         lngCliente: lngCli,
       });
+
       if (!activo) return;
-      if (Array.isArray(info.geometria_geojson) && info.geometria_geojson.length > 1) {
-        setRutaCoords(
-          info.geometria_geojson.map(([lon, lat]) => ({
-            latitude: Number(lat),
-            longitude: Number(lon),
-          }))
-        );
+
+      if (info.ruta_real_calles && Array.isArray(info.geometria_ruta) && info.geometria_ruta.length > 1) {
+        activeRouteCoordsRef.current = info.geometria_ruta;
+        lastRouteOriginRef.current = {
+          bookingKey,
+          lat: targetLatPro,
+          lng: targetLngPro,
+        };
+        setRutaCoords(info.geometria_ruta);
+        setRouteVersion((v) => v + 1);
+        setRutaMeta(info);
+
+        if (onRouteCalculated) onRouteCalculated(info);
+
+        // Encuadrar cámara automáticamente la primera vez que se obtiene la ruta real en este estado
+        if (fittedBookingRef.current !== bookingKey) {
+          fittedBookingRef.current = bookingKey;
+          setTimeout(() => {
+            if (activo) encuadrarRutaEnMapa(info.geometria_ruta);
+          }, 180);
+        }
       } else {
-        setRutaCoords([
-          { latitude: targetLatPro, longitude: targetLngPro },
-          { latitude: latCli, longitude: lngCli },
-        ]);
+        // Si no hay ruta vial (ej. ya está en la misma ubicación <= 20m o sin conexión), no dibujar línea recta falsa
+        setRutaMeta(info);
+        if (info.misma_ubicacion) {
+          activeRouteCoordsRef.current = [];
+          setRutaCoords([]);
+          setRouteVersion((v) => v + 1);
+        }
+        if (onRouteCalculated) onRouteCalculated(info);
       }
+
       setCargandoRuta(false);
     }
-    cargarGeometriaRuta();
+
+    cargarGeometriaRutaReal();
     return () => {
       activo = false;
     };
-  }, [mostrarRuta, targetLatPro, targetLngPro, latCli, lngCli]);
+  }, [
+    mostrarRuta,
+    solicitud?.codigo_reserva,
+    solicitud?.estado,
+    targetLatPro,
+    targetLngPro,
+    latCli,
+    lngCli,
+    encuadrarRutaEnMapa,
+    onRouteCalculated,
+  ]);
 
   const centrarMapa = () => {
     if (!mapRef.current) return;
+    if (mostrarRuta) {
+      encuadrarRutaEnMapa(activeRouteCoordsRef.current);
+      return;
+    }
     mapRef.current.animateToRegion(
       {
         latitude: latCli,
@@ -122,9 +270,17 @@ export default function BeautyFlashMapView({
         latitudeDelta: 0.018,
         longitudeDelta: 0.018,
       },
-      450
+      420
     );
   };
+
+  const etaTexto = solicitud?.llegada_confirmada
+    ? 'Profesional en el destino'
+    : rutaMeta?.eta_disponible
+    ? `${rutaMeta.tiempo_texto} • ${rutaMeta.distancia_texto}`
+    : solicitud?.tiempo_estimado_minutos != null && solicitud?.distancia_estimada_km != null
+    ? `~${solicitud.tiempo_estimado_minutos} min • ${solicitud.distancia_estimada_km} km`
+    : 'Calculando ruta vial...';
 
   return (
     <View style={[styles.wrapper, fullScreen ? styles.fullScreen : { height }]}>
@@ -142,16 +298,18 @@ export default function BeautyFlashMapView({
         showsMyLocationButton={false}
         showsCompass
       >
+        {/* Marcador Destino / Cliente */}
         <Marker
           coordinate={{ latitude: latCli, longitude: lngCli }}
-          title="Punto de Atención"
-          description={solicitud?.direccion_servicio || 'Tu ubicación actual'}
+          title="Destino del servicio"
+          description={solicitud?.direccion_servicio || 'Ubicación del cliente'}
         >
           <View style={styles.clientPin}>
-            <Feather name="user" size={14} color="#FFFFFF" />
+            <AppIcon name="home" size={14} color="#FFFFFF" filled />
           </View>
         </Marker>
 
+        {/* Marcadores de profesionales cercanos (cuando no hay ruta activa) */}
         {!mostrarRuta &&
           estilistas.map((pro) => (
             <Marker
@@ -161,82 +319,101 @@ export default function BeautyFlashMapView({
                 longitude: Number(pro.longitud || lngCli),
               }}
               title={pro.nombre}
-              description={`${pro.especialidad || 'Especialista'} • ${pro.barrio || ''}`}
+              description={`${pro.especialidad || 'Profesional'} • ${pro.barrio || ''}`}
               onPress={() => onPressMarker && onPressMarker(pro)}
             >
               <View style={styles.proPin}>
-                <Feather name="scissors" size={13} color="#FFFFFF" />
+                <AppIcon name="briefcase" size={13} color="#FFFFFF" filled />
               </View>
             </Marker>
           ))}
 
-        {mostrarRuta && (
+        {/* Marcador del Profesional en desplazamiento */}
+        {mostrarRuta && hasProCoords && (
           <Marker
             coordinate={animatedProCoord}
             title={solicitud?.profesional_nombre || 'Profesional asignado'}
             description={
               solicitud?.llegada_confirmada
-                ? '¡Ya se encuentra en tu ubicación!'
-                : `Tiempo estimado: ~${solicitud?.tiempo_estimado_minutos || 1} min`
+                ? 'Ha llegado a tu ubicación'
+                : etaTexto
             }
           >
             <View
               style={[
-                styles.proPin,
+                styles.proPinActive,
                 solicitud?.llegada_confirmada && { backgroundColor: colors.accent },
               ]}
             >
-              <Feather
-                name={solicitud?.llegada_confirmada ? 'check' : 'navigation'}
-                size={14}
+              <AppIcon
+                name={solicitud?.llegada_confirmada ? 'check' : 'navigate'}
+                size={15}
                 color="#FFFFFF"
+                filled
               />
             </View>
           </Marker>
         )}
 
+        {/* Polilínea vial real siguiendo calles y carreteras (key dinámica evita rutas fantasma en Android) */}
         {mostrarRuta && rutaCoords.length > 1 && (
           <>
             <Polyline
+              key={`route-shadow-${routeVersion}`}
               coordinates={rutaCoords}
-              strokeColor="rgba(0,0,0,0.15)"
+              strokeColor="rgba(20, 20, 19, 0.18)"
               strokeWidth={8}
+              lineCap="round"
+              lineJoin="round"
             />
             <Polyline
+              key={`route-main-${routeVersion}`}
               coordinates={rutaCoords}
-              strokeColor={colors.primary}
+              strokeColor={colors.accent}
               strokeWidth={5}
+              lineCap="round"
+              lineJoin="round"
             />
           </>
         )}
       </MapView>
 
+      {/* Indicador flotante de distancia real y ETA */}
       {mostrarRuta && (
-        <View style={styles.liveEtaBadge}>
-          <Feather
-            name={solicitud?.llegada_confirmada ? 'check-circle' : 'clock'}
-            size={13}
-            color={solicitud?.llegada_confirmada ? colors.accent : colors.primary}
+        <View style={[styles.liveEtaBadge, fullScreen && { top: 72 }]}>
+          <AppIcon
+            name={solicitud?.llegada_confirmada ? 'checkCircle' : 'navigate'}
+            size={14}
+            color={solicitud?.llegada_confirmada ? colors.accent : colors.textDark}
+            filled={Boolean(solicitud?.llegada_confirmada)}
           />
-          <Text style={styles.liveEtaText}>
-            {solicitud?.llegada_confirmada
-              ? '¡Profesional en puerta!'
-              : `Estimación: ~${solicitud?.tiempo_estimado_minutos ?? 4} min (${
-                  solicitud?.distancia_estimada_km ?? 0.4
-                } km)`}
+          <Text style={styles.liveEtaText} numberOfLines={1}>
+            {etaTexto}
           </Text>
         </View>
       )}
 
-      {cargandoRuta && (
-        <View style={styles.routeLoader}>
-          <ActivityIndicator size="small" color={colors.primary} />
-          <Text style={styles.routeLoaderText}>Actualizando ruta y estimación...</Text>
+      {/* Aviso discreto de pérdida temporal de señal GPS */}
+      {gpsSignalLost && (
+        <View style={[styles.gpsWarningBadge, fullScreen && { top: 112 }]}>
+          <AppIcon name="location" size={13} color={colors.danger} />
+          <Text style={styles.gpsWarningText}>Señal GPS débil • Esperando actualización</Text>
         </View>
       )}
 
-      <TouchableOpacity style={styles.centerBtn} onPress={centrarMapa}>
-        <Feather name="crosshair" size={18} color={colors.textDark} />
+      {cargandoRuta && (
+        <View style={[styles.routeLoader, fullScreen && { top: 72 }]}>
+          <ActivityIndicator size="small" color={colors.accent} />
+          <Text style={styles.routeLoaderText}>Trazando ruta vial...</Text>
+        </View>
+      )}
+
+      <TouchableOpacity
+        style={[styles.centerBtn, fullScreen && { bottom: 230 }]}
+        onPress={centrarMapa}
+        accessibilityLabel="Centrar mapa"
+      >
+        <AppIcon name="locate-outline" size={19} color={colors.textDark} />
       </TouchableOpacity>
     </View>
   );
@@ -259,9 +436,9 @@ const styles = StyleSheet.create({
     height: '100%',
   },
   clientPin: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
+    width: 34,
+    height: 34,
+    borderRadius: 17,
     backgroundColor: colors.primary,
     borderWidth: 2.5,
     borderColor: '#FFFFFF',
@@ -272,7 +449,17 @@ const styles = StyleSheet.create({
     width: 34,
     height: 34,
     borderRadius: 17,
-    backgroundColor: colors.primary,
+    backgroundColor: colors.accent,
+    borderWidth: 2.5,
+    borderColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  proPinActive: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: colors.accent,
     borderWidth: 2.5,
     borderColor: '#FFFFFF',
     alignItems: 'center',
@@ -285,25 +472,46 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    backgroundColor: 'rgba(255,255,255,0.95)',
+    backgroundColor: 'rgba(255,255,255,0.96)',
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: colors.border,
+    maxWidth: '75%',
+  },
+  liveEtaText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: colors.textDark,
+    flexShrink: 1,
+  },
+  gpsWarningBadge: {
+    position: 'absolute',
+    top: 52,
+    right: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: colors.dangerSoft,
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: 12,
     borderWidth: 1,
-    borderColor: colors.border,
+    borderColor: 'rgba(184, 59, 59, 0.22)',
   },
-  liveEtaText: {
+  gpsWarningText: {
     fontSize: 11,
-    fontWeight: '800',
-    color: colors.textDark,
-  flexShrink: 1 },
+    fontWeight: '700',
+    color: colors.danger,
+  },
   centerBtn: {
     position: 'absolute',
-    right: 12,
-    bottom: 12,
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+    right: 14,
+    bottom: 14,
+    width: 42,
+    height: 42,
+    borderRadius: 21,
     backgroundColor: '#FFFFFF',
     alignItems: 'center',
     justifyContent: 'center',
@@ -318,14 +526,17 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    backgroundColor: 'rgba(255,255,255,0.94)',
+    backgroundColor: 'rgba(255,255,255,0.96)',
     paddingHorizontal: 10,
     paddingVertical: 6,
     borderRadius: 12,
+    borderWidth: 1,
+    borderColor: colors.border,
   },
   routeLoaderText: {
     fontSize: 11,
     fontWeight: '700',
     color: colors.textDark,
-  flexShrink: 1 },
+    flexShrink: 1,
+  },
 });

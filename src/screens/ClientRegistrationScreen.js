@@ -46,55 +46,23 @@ export default function ClientRegistrationScreen({ navigation }) {
   });
 
   const onSubmit = async (values) => {
-    setCargando(true);
     setErrorMsg('');
+    const rawTel = values.telefono.trim();
+    const tel = rawTel.startsWith('+')
+      ? rawTel
+      : `+57${rawTel.replace(/\s+/g, '')}`;
+    const cleanEmail = values.correo.trim().toLowerCase();
+    const cleanName = values.nombre.trim();
 
-    try {
-      await obtenerUbicacionExactaGPS('cliente').catch(() => null);
-      const rawTel = values.telefono.trim();
-      const tel = rawTel.startsWith('+')
-        ? rawTel
-        : `+57${rawTel.replace(/\s+/g, '')}`;
-      const cleanEmail = values.correo.trim().toLowerCase();
-      const cleanName = values.nombre.trim();
-
-      const resp = await callBackendApi('/auth/register/client', 'POST', {
+    navigation.navigate('IdentityVerification', {
+      rol: 'cliente',
+      registrationDraft: {
         nombre_completo: cleanName,
         correo: cleanEmail,
         telefono: tel,
         password: values.password.trim(),
-        barrio: sessionStore.clientUser.barrio || 'Cali',
-        direccion_principal: sessionStore.clientUser.direccion_principal || 'Cali, Colombia',
-      });
-
-      sessionStore.userId = resp?.usuario?.id || sessionStore.userId;
-      sessionStore.roles = ['CLIENT'];
-      sessionStore.selectedRole = 'cliente';
-      sessionStore.activeRoleSession = 'cliente';
-      sessionStore.isAuthenticated = true;
-      sessionStore.token = resp?.token || `sb-cli-${Date.now()}`;
-      sessionStore.clientUser = {
-        ...sessionStore.clientUser,
-        id: resp?.usuario?.id || null,
-        nombre_completo: cleanName,
-        correo: cleanEmail,
-        telefono: tel,
-      };
-
-      if (sessionStore.userId) {
-        await guardarSesionPersistente({
-          usuarioId: sessionStore.userId,
-          token: sessionStore.token,
-          selectedMode: 'cliente',
-        });
-      }
-
-      navigation.reset({ index: 0, routes: [{ name: 'Home' }] });
-    } catch (err) {
-      setErrorMsg(err.message || 'No se pudo completar el registro.');
-    } finally {
-      setCargando(false);
-    }
+      },
+    });
   };
 
   return (
@@ -223,7 +191,8 @@ export default function ClientRegistrationScreen({ navigation }) {
             ) : null}
 
             <CustomButton
-              title="Crear cuenta"
+              title="Continuar a verificación"
+              iconRight="arrow-right"
               loading={cargando}
               onPress={handleSubmit(onSubmit)}
               className="mt-2"

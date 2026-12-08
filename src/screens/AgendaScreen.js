@@ -17,6 +17,8 @@ import {
   formatCOP,
   ESTADOS_SOLICITUD_OFICIALES,
   obtenerSolicitudActiva,
+  responderSolicitudPorProfesional,
+  confirmarDefinitivamentePorCliente,
   iniciarServicioConCronometro,
   cancelarSolicitudPorCliente,
   sincronizarEstadoDesdeSupabase,
@@ -277,7 +279,17 @@ export default function AgendaScreen({ navigation }) {
             })}
           </View>
 
-          <View className="flex-row gap-2 mt-3.5 pt-3 border-t border-hairline">
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              marginTop: 14,
+              paddingTop: 12,
+              borderTopWidth: 1,
+              borderTopColor: colors.borderLight,
+            }}
+          >
             <ScalePressable
               onPress={() => setMostrarTodas(true)}
               className={`px-3.5 py-1.5 rounded-full ${
@@ -341,6 +353,13 @@ export default function AgendaScreen({ navigation }) {
           />
         ) : (
           citasVisibles.map((cita, idx) => {
+            const pendientePro =
+              cita.estado === ESTADOS_SOLICITUD_OFICIALES.PENDIENTE_ACEPTACION_PRO;
+            const aceptadaPorPro =
+              cita.estado === ESTADOS_SOLICITUD_OFICIALES.ACEPTADA_POR_PRO ||
+              cita.estado === ESTADOS_SOLICITUD_OFICIALES.PENDIENTE_CONFIRMACION_CLIENTE;
+            const confirmadaCliente =
+              cita.estado === ESTADOS_SOLICITUD_OFICIALES.CONFIRMADA_POR_CLIENTE;
             const enCamino = cita.estado === ESTADOS_SOLICITUD_OFICIALES.EN_CAMINO;
             const enServicio = cita.estado === ESTADOS_SOLICITUD_OFICIALES.EN_SERVICIO;
             const finalizadaSinPago =
@@ -350,14 +369,16 @@ export default function AgendaScreen({ navigation }) {
             return (
               <FadeInView key={cita.codigo_reserva || idx} delay={Math.min(idx * 50, 200)}>
                 <View className="flex-row items-center bg-surface border border-hairline rounded-2xl p-3.5 mb-3">
-                  <Image
-                    source={{
-                      uri:
-                        cita.servicio_foto ||
-                        'https://images.unsplash.com/photo-1585747860715-2ba37e788b70?w=300',
-                    }}
-                    className="w-[64px] h-[74px] rounded-xl bg-surface-muted"
-                  />
+                  {cita.servicio_foto ? (
+                    <Image
+                      source={{ uri: cita.servicio_foto }}
+                      className="w-[64px] h-[74px] rounded-xl bg-surface-muted"
+                    />
+                  ) : (
+                    <View className="w-[64px] h-[74px] rounded-xl bg-surface-muted border border-hairline items-center justify-center">
+                      <Feather name="calendar" size={20} color={colors.textMuted} />
+                    </View>
+                  )}
                   <View className="flex-1 ml-3.5">
                     <Text className="text-[15px] font-bold text-charcoal" numberOfLines={1}>
                       {isPro ? cita.cliente_nombre : cita.servicio_nombre}
@@ -373,55 +394,118 @@ export default function AgendaScreen({ navigation }) {
 
                     <View className="flex-row flex-wrap items-center gap-2">
                       {isPro ? (
-                        <>
-                          <ScalePressable
-                            onPress={() =>
-                              navigation.navigate('BookingTracking', {
-                                codigo_reserva: cita.codigo_reserva,
-                              })
-                            }
-                            className="flex-row items-center gap-1 bg-alabaster border border-hairline px-3 py-1.5 rounded-lg"
-                          >
-                            <Feather name="map" size={12} color={colors.textDark} />
-                            <Text className="text-[11.5px] font-semibold text-charcoal">
-                              Ver ruta
-                            </Text>
-                          </ScalePressable>
-
-                          <ScalePressable
-                            disabled={iniciandoEsta}
-                            onPress={() =>
-                              enServicio
-                                ? navigation.navigate('ServiceInProgress', {
-                                    codigo_reserva: cita.codigo_reserva,
-                                  })
-                                : handleIniciarServicioPro(cita)
-                            }
-                            className="bg-charcoal px-3 py-1.5 rounded-lg"
-                          >
-                            {iniciandoEsta ? (
-                              <ActivityIndicator size="small" color="#FFFFFF" />
-                            ) : (
+                        pendientePro ? (
+                          <>
+                            <ScalePressable
+                              disabled={iniciandoEsta}
+                              onPress={async () => {
+                                setIniciandoCodigo(cita.codigo_reserva);
+                                try {
+                                  await responderSolicitudPorProfesional('aceptar', cita);
+                                  refrescar();
+                                } catch (err) {
+                                  setModalError({
+                                    visible: true,
+                                    title: 'No se pudo aceptar',
+                                    message: err.message || 'Inténtalo de nuevo.',
+                                  });
+                                } finally {
+                                  setIniciandoCodigo(null);
+                                }
+                              }}
+                              className="bg-charcoal px-3 py-1.5 rounded-lg"
+                            >
                               <Text className="text-[11.5px] font-semibold text-white">
-                                {enServicio ? 'Cronómetro' : 'Iniciar'}
+                                Aceptar
                               </Text>
-                            )}
-                          </ScalePressable>
+                            </ScalePressable>
+                            <ScalePressable
+                              disabled={iniciandoEsta}
+                              onPress={async () => {
+                                setIniciandoCodigo(cita.codigo_reserva);
+                                try {
+                                  await responderSolicitudPorProfesional('rechazar', cita);
+                                  refrescar();
+                                } catch (err) {
+                                  setModalError({
+                                    visible: true,
+                                    title: 'No se pudo rechazar',
+                                    message: err.message || 'Inténtalo de nuevo.',
+                                  });
+                                } finally {
+                                  setIniciandoCodigo(null);
+                                }
+                              }}
+                              className="bg-alabaster border border-hairline px-3 py-1.5 rounded-lg"
+                            >
+                              <Text className="text-[11.5px] font-semibold text-stone">
+                                Rechazar
+                              </Text>
+                            </ScalePressable>
+                          </>
+                        ) : (
+                          <>
+                            <ScalePressable
+                              onPress={() =>
+                                navigation.navigate('BookingTracking', {
+                                  codigo_reserva: cita.codigo_reserva,
+                                })
+                              }
+                              className="flex-row items-center gap-1 bg-alabaster border border-hairline px-3 py-1.5 rounded-lg"
+                            >
+                              <Feather name="map" size={12} color={colors.textDark} />
+                              <Text className="text-[11.5px] font-semibold text-charcoal">
+                                Ver ruta
+                              </Text>
+                            </ScalePressable>
 
-                          <ScalePressable
-                            onPress={() =>
-                              navigation.navigate('ChatScreen', {
-                                codigo_reserva: cita.codigo_reserva,
-                              })
-                            }
-                            className="bg-alabaster border border-hairline px-2.5 py-1.5 rounded-lg"
-                          >
-                            <Feather name="message-square" size={13} color={colors.textDark} />
-                          </ScalePressable>
-                        </>
+                            <ScalePressable
+                              disabled={iniciandoEsta}
+                              onPress={() =>
+                                enServicio
+                                  ? navigation.navigate('ServiceInProgress', {
+                                      codigo_reserva: cita.codigo_reserva,
+                                    })
+                                  : handleIniciarServicioPro(cita)
+                              }
+                              className="bg-charcoal px-3 py-1.5 rounded-lg"
+                            >
+                              {iniciandoEsta ? (
+                                <ActivityIndicator size="small" color="#FFFFFF" />
+                              ) : (
+                                <Text className="text-[11.5px] font-semibold text-white">
+                                  {enServicio ? 'Cronómetro' : 'Iniciar'}
+                                </Text>
+                              )}
+                            </ScalePressable>
+
+                            <ScalePressable
+                              onPress={() =>
+                                navigation.navigate('ChatScreen', {
+                                  codigo_reserva: cita.codigo_reserva,
+                                })
+                              }
+                              className="bg-alabaster border border-hairline px-2.5 py-1.5 rounded-lg"
+                            >
+                              <Feather name="message-square" size={13} color={colors.textDark} />
+                            </ScalePressable>
+                          </>
+                        )
                       ) : (
                         <>
-                          {enCamino || enServicio ? (
+                          {aceptadaPorPro ? (
+                            <ScalePressable
+                              onPress={async () => {
+                                await confirmarDefinitivamentePorCliente();
+                                refrescar();
+                              }}
+                              className="bg-sage px-3 py-1.5 rounded-lg"
+                            >
+                              <Text className="text-[11.5px] font-semibold text-white">
+                                Confirmar cita
+                              </Text>
+                            </ScalePressable>
+                          ) : confirmadaCliente || enCamino || enServicio ? (
                             <ScalePressable
                               onPress={() =>
                                 enServicio
@@ -436,7 +520,7 @@ export default function AgendaScreen({ navigation }) {
                             >
                               <Feather name="map" size={12} color="#FFFFFF" />
                               <Text className="text-[11.5px] font-semibold text-white">
-                                {enServicio ? 'En proceso' : 'Ver ruta'}
+                                {enServicio ? 'En proceso' : 'Seguimiento'}
                               </Text>
                             </ScalePressable>
                           ) : finalizadaSinPago ? (
@@ -454,7 +538,9 @@ export default function AgendaScreen({ navigation }) {
                             </ScalePressable>
                           ) : (
                             <View className="bg-bronze-soft px-2.5 py-1 rounded-full">
-                              <Text className="text-[11px] font-bold text-bronze">Pendiente</Text>
+                              <Text className="text-[11px] font-bold text-bronze">
+                                Pendiente de respuesta
+                              </Text>
                             </View>
                           )}
 

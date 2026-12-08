@@ -23,8 +23,10 @@ export {
 } from '../patterns/RequestStateFactory';
 export {
   normalizarYValidarCoordenadas,
+  decodificarPolilineaGoogle,
   calcularDistanciaMetros,
   calcularDistanciaKm,
+  calcularDistanciaMinimaARutaMetros,
   calcularRutaYDistanciaReal,
 } from '../patterns/DistanceStrategy';
 export { sessionStore } from '../services/sessionStore';
@@ -33,7 +35,10 @@ export {
   esUrlImagenRemotaValida,
   sanitizarUrlImagenRemota,
 } from '../services/storageService';
-export { obtenerUbicacionExactaGPS } from '../services/locationService';
+export {
+  obtenerUbicacionExactaGPS,
+  iniciarSeguimientoGPSProfesional,
+} from '../services/locationService';
 export {
   obtenerDeviceSignature,
   limpiarDatosUsuarioEnMemoria,
@@ -60,6 +65,9 @@ export {
   obtenerSaldoRealProfesionalDesdeSupabase,
   desactivarServiciosDeProfesionalSinSaldo,
   sincronizarBilleteraDesdeSupabase,
+  clasificarMovimientoBilletera,
+  filtrarHistorialMovimientos,
+  obtenerHistorialMovimientosProfesional,
   iniciarTransaccionWompiSandbox,
   procesarConfirmacionWebhookWompiSandbox,
   ejecutarPagoConDatosPruebaWompiSandbox,
@@ -77,14 +85,28 @@ export {
   obtenerSolicitudActiva,
   obtenerSaldoConocidoProfesional,
   obtenerServiciosActivosParaClientes,
+  obtenerProfesionalesCercanosParaClientes,
+  obtenerPerfilCompletoProfesional,
   verificarElegibilidadPrimerDomicilio,
   guardarServicioCatalogoEnSupabase,
   agregarNotificacionTiempoReal,
   marcarNotificacionesComoLeidas,
+  marcarNotificacionIndividualComoLeida,
+  eliminarNotificacionIndividual,
+  eliminarTodasLasNotificaciones,
+  obtenerConteoNotificacionesNoLeidas,
   verificarDisponibilidadEspecialista,
+  parsearHoraEnMinutos,
+  esHorarioFuturoValido,
+  filtrarBloquesVigentesPorFecha,
+  obtenerHorariosOcupadosProfesional,
+  calcularMetricasRealesProfesional,
   crearUnicaSolicitudServicio,
   responderSolicitudPorProfesional,
   confirmarDefinitivamentePorCliente,
+  iniciarRutaProfesional,
+  evaluarProximidadLlegadaDomicilio,
+  actualizarUbicacionProfesionalEnRuta,
   confirmarLlegadaProfesionalAlDestino,
   cancelarSolicitudPorCliente,
   actualizarEstadoSolicitudActiva,
@@ -110,7 +132,12 @@ export {
   pagarServicioConTarjetaWompi,
   seleccionarPagoEnEfectivo,
   confirmarEfectivoRecibidoPorProfesional,
+  listarMediosRetiroProfesional,
+  guardarMedioRetiroProfesional,
+  liberarSaldoRetenidoPorServicioCompletado,
+  listarRetirosProfesional,
   solicitarRetiroDineroProfesional,
+  resolverRetiroProfesionalAdmin,
   calificarServicioFinalizado,
   enviarTicketSoporte,
 } from '../services/marketplaceFlowService';

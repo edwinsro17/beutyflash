@@ -82,8 +82,8 @@ export default function WalletTxDetailScreen({ navigation, route }) {
               <Text style={styles.rowValue}>{tx.creado_en || 'Registrado'}</Text>
             </View>
             <View style={styles.row}>
-              <Text style={styles.rowLabel}>Método / Origen</Text>
-              <Text style={styles.rowValue}>{tx.metodo_pago || 'Billetera Prepago'}</Text>
+              <Text style={styles.rowLabel}>Método / Destino</Text>
+              <Text style={styles.rowValue}>{tx.destino_detalle || tx.metodo_pago || 'Billetera BeautyFlash'}</Text>
             </View>
             <View style={styles.row}>
               <Text style={styles.rowLabel}>Saldo anterior</Text>

@@ -70,6 +70,16 @@ const env = {
   WOMPI_PRIVATE_KEY: (process.env.WOMPI_PRIVATE_KEY || '').trim(),
   WOMPI_INTEGRITY_SECRET: resolvedIntegritySecret,
   WOMPI_EVENTS_SECRET: resolvedEventsSecret,
+
+  // Configuración KYC / OCR / Biometría Real (Exclusivamente en el Backend)
+  KYC_PROVIDER: (process.env.KYC_PROVIDER || 'local_tesseract_faceapi').trim(),
+  KYC_FACE_SIMILARITY_THRESHOLD: Number(process.env.KYC_FACE_SIMILARITY_THRESHOLD || 85),
+  KYC_FACE_REVIEW_THRESHOLD: Number(process.env.KYC_FACE_REVIEW_THRESHOLD || 70),
+  KYC_ENFORCE_ON_REGISTER: process.env.KYC_ENFORCE_ON_REGISTER || 'true',
+  AWS_REGION: (process.env.AWS_REGION || 'us-east-1').trim(),
+  AWS_ACCESS_KEY_ID: (process.env.AWS_ACCESS_KEY_ID || '').trim(),
+  AWS_SECRET_ACCESS_KEY: (process.env.AWS_SECRET_ACCESS_KEY || '').trim(),
+  TRUORA_API_KEY: (process.env.TRUORA_API_KEY || '').trim(),
 };
 
 module.exports = { env };

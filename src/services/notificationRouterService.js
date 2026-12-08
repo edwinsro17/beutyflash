@@ -44,7 +44,7 @@ export const NOTIFICATION_ROUTE_MAP = Object.freeze({
   PRO_RECHARGE_APPROVED: { screen: 'WalletHistory', requiredMode: 'profesional' },
   PRO_RECHARGE_REJECTED: { screen: 'Billetera', requiredMode: 'profesional' },
   PRO_COMMISSION_DEDUCTED: { screen: 'WalletHistory', requiredMode: 'profesional' },
-  PRO_INSUFFICIENT_BALANCE: { screen: 'WalletRecharge', requiredMode: 'profesional' },
+  PRO_INSUFFICIENT_BALANCE: { screen: 'Billetera', requiredMode: 'profesional' },
 });
 
 export function resolverRutaNotificacion(notificacion) {

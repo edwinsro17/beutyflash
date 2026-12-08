@@ -16,6 +16,7 @@ import { sessionStore } from './sessionStore';
 import { formatCOP } from '../utils/formatters';
 import { ESTADOS_SOLICITUD_OFICIALES } from '../patterns/RequestStateFactory';
 import { agregarNotificacionTiempoReal } from './bookingService';
+import { callBackendApi } from './authService';
 import { setStorageItem } from './deviceStorage';
 import {
   iniciarTransaccionWompiSandbox,
@@ -98,7 +99,7 @@ function getCurrentUserId() {
     sessionStore.clientUser?.id ||
     sessionStore.proUser?.usuario_id ||
     sessionStore.proUser?.id ||
-    1
+    null
   );
 }
 
@@ -456,17 +457,24 @@ async function persistirEstadoCronometroEnSupabase(codigoReserva, fullPayload, l
 
 export async function iniciarServicioConCronometro(solicitud) {
   if (!solicitud) return null;
+
+  // Idempotencia: impedir que un mismo servicio se inicie dos veces o se duplique notificación
+  if (solicitud.estado === ESTADOS_SOLICITUD_OFICIALES.FINALIZADA) {
+    return solicitud;
+  }
+  if (
+    solicitud.estado === ESTADOS_SOLICITUD_OFICIALES.EN_SERVICIO &&
+    solicitud.started_at
+  ) {
+    return solicitud;
+  }
+
   const nowIso = new Date(getSupabaseServerNowMs()).toISOString();
   const prevAccum = Math.max(
     0,
     Math.floor(Number(solicitud.accumulated_seconds ?? solicitud.tiempo_servicio_segundos) || 0)
   );
-  const alreadyRunning =
-    solicitud.estado === ESTADOS_SOLICITUD_OFICIALES.EN_SERVICIO &&
-    solicitud.started_at &&
-    obtenerEstadoTemporizadorServicio(solicitud) === 'running';
-
-  const startedAtIso = alreadyRunning ? solicitud.started_at : nowIso;
+  const startedAtIso = solicitud.started_at || nowIso;
 
   solicitud.estado = ESTADOS_SOLICITUD_OFICIALES.EN_SERVICIO;
   solicitud.timer_status = 'running';
@@ -639,6 +647,8 @@ export async function finalizarServicioParaCobro(solicitud, segundosTranscurrido
  * - Profesional recibe neto: Precio Base - 10% comisión
  * - Plataforma recibe: 5% cliente + 10% profesional (15% del Precio Base)
  */
+const inFlightServiceBookings = new Set();
+
 export async function pagarServicioConTarjetaWompi({ solicitud, tarjeta = null }) {
   if (!solicitud) throw new Error('No se encontró la reserva a pagar.');
 
@@ -653,6 +663,19 @@ export async function pagarServicioConTarjetaWompi({ solicitud, tarjeta = null }
       nuevoSaldoPro: Number(sessionStore.wallet?.saldo_disponible_cop) || 0,
     };
   }
+
+  if (bookingKey && inFlightServiceBookings.has(bookingKey)) {
+    throw new Error('Ya hay un pago en proceso para esta reserva. Espera unos segundos.');
+  }
+  if (bookingKey) inFlightServiceBookings.add(bookingKey);
+  try {
+    return await ejecutarPagoServicioConTarjetaInterno({ solicitud, tarjeta, bookingKey });
+  } finally {
+    if (bookingKey) inFlightServiceBookings.delete(bookingKey);
+  }
+}
+
+async function ejecutarPagoServicioConTarjetaInterno({ solicitud, tarjeta = null, bookingKey }) {
 
   const precioBase = Math.max(
     1000,
@@ -677,14 +700,15 @@ export async function pagarServicioConTarjetaWompi({ solicitud, tarjeta = null }
   });
   const totalCobrarClienteCop = Math.max(1000, desglose.totalPagarClienteCop);
 
-  // Ejecutar transacción en Wompi Sandbox marcada como SERVICE_PAYMENT para que el webhook
-  // NO acredite el bruto (105%) como si fuera una recarga de billetera.
+  // Ejecutar transacción REAL en Wompi Sandbox marcada como SERVICE_PAYMENT para que aparezca
+  // en el panel de Wompi Sandbox y el webhook aplique la comisión (10%) sin duplicar saldos.
   const wompiAttempt = await iniciarTransaccionWompiSandbox({
     montoCop: totalCobrarClienteCop,
     metodoPago: 'CARD',
     purpose: 'SERVICE_PAYMENT',
     bookingCode: solicitud.codigo_reserva,
     netProfessionalCop: desglose.netoProfesionalCop,
+    profesionalId: solicitud.profesional_id || null,
   });
 
   const pagoRes = await ejecutarPagoConDatosPruebaWompiSandbox({
@@ -696,6 +720,8 @@ export async function pagarServicioConTarjetaWompi({ solicitud, tarjeta = null }
       exp_date: tarjeta?.vencimiento || '08/29',
       cvc: tarjeta?.cvv_sandbox || '123',
       card_holder: tarjeta?.titular || sessionStore.clientUser?.nombre_completo || 'APPROVED',
+      customer_email:
+        sessionStore.clientUser?.correo || 'cliente@beautyflash.co',
     },
   });
 
@@ -705,6 +731,10 @@ export async function pagarServicioConTarjetaWompi({ solicitud, tarjeta = null }
         `El pago con tarjeta no fue aprobado (estado: ${pagoRes?.status || 'ERROR'}).`
     );
   }
+
+  solicitud.wompi_transaction_id = pagoRes?.wompi_transaction_id || null;
+  solicitud.wompi_reference = pagoRes?.reference || wompiAttempt.reference;
+  solicitud.estado_pago = 'PAGADO';
 
   if (bookingKey) paidServiceCardBookings.add(bookingKey);
 
@@ -745,7 +775,10 @@ export async function pagarServicioConTarjetaWompi({ solicitud, tarjeta = null }
   solicitud.pago_completado = true;
   solicitud.chat_activo = false;
 
-  const proId = solicitud.profesional_id || sessionStore.proUser?.usuario_id || 2;
+  const proId = solicitud.profesional_id || sessionStore.proUser?.usuario_id;
+  if (!proId) {
+    throw new Error('La solicitud no tiene un profesional válido asignado para recibir el pago.');
+  }
   // Consultar siempre el saldo REAL del profesional en Supabase para sumar ÚNICAMENTE el neto exacto (90%)
   const { walletProId, saldoDisponibleCop: saldoRealPro, walletRow } =
     await obtenerSaldoRealProfesionalDesdeSupabase(proId);
@@ -852,6 +885,9 @@ export async function pagarServicioConTarjetaWompi({ solicitud, tarjeta = null }
       comision_profesional_cop: desglose.comisionProfesionalCop,
       ganancia_neta_profesional_cop: desglose.netoProfesionalCop,
       ingreso_plataforma_cop: desglose.ingresoPlataformaCop,
+      estado_pago: 'PAGADO',
+      wompi_transaction_id: solicitud.wompi_transaction_id || null,
+      wompi_reference: solicitud.wompi_reference || null,
       pago_completado: true,
       chat_activo: false,
     }
@@ -869,7 +905,7 @@ export async function pagarServicioConTarjetaWompi({ solicitud, tarjeta = null }
     ).catch(() => {});
   });
 
-  const targetWalletProId = Number(walletProId) || Number(proId) || 2;
+  const targetWalletProId = Number(walletProId || proId);
   const walletUpsertPayload = {
     profesional_id: targetWalletProId,
     saldo_disponible_cop: nuevoSaldoPro,
@@ -1159,65 +1195,378 @@ export async function confirmarEfectivoRecibidoPorProfesional({
   return { exito: true, montoCop: desglose.precioBaseCop, desglose };
 }
 
-export async function solicitarRetiroDineroProfesional({ montoCop, tarjeta }) {
-  const monto = Number(String(montoCop).replace(/\D/g, ''));
-  if (!Number.isFinite(monto) || monto < 10000) {
-    throw new Error('El monto mínimo a retirar es $10.000 COP.');
+export async function listarRetirosProfesional(customProId = null) {
+  const proId =
+    customProId ||
+    sessionStore.proUser?.usuario_id ||
+    sessionStore.userId ||
+    sessionStore.proUser?.id ||
+    null;
+  if (!proId) return [];
+
+  try {
+    const apiRes = await callBackendApi(`/wallet/${proId}/withdrawals`, 'GET').catch(() => null);
+    if (apiRes?.exito && Array.isArray(apiRes.retiros)) {
+      return apiRes.retiros;
+    }
+
+    const rows = await SupabaseRepository.select(
+      'retiros_profesional',
+      `profesional_id=eq.${encodeURIComponent(proId)}&select=*&order=created_at.desc&limit=30`
+    ).catch(() => null);
+    if (Array.isArray(rows)) {
+      return rows;
+    }
+  } catch (_e) {}
+
+  return [];
+}
+
+export async function listarMediosRetiroProfesional() {
+  const proId =
+    sessionStore.proUser?.usuario_id ||
+    sessionStore.userId ||
+    sessionStore.proUser?.id ||
+    null;
+  if (!proId) return [];
+
+  try {
+    const apiRes = await callBackendApi(`/wallet/${proId}/payout-accounts`, 'GET').catch(() => null);
+    if (apiRes?.exito && Array.isArray(apiRes.medios_retiro)) {
+      sessionStore.mediosRetiroPro = apiRes.medios_retiro;
+      return apiRes.medios_retiro;
+    }
+
+    const rows = await SupabaseRepository.select(
+      'medios_retiro_profesional',
+      `profesional_id=eq.${encodeURIComponent(proId)}&select=*&order=es_principal.desc,updated_at.desc`
+    ).catch(() => null);
+    if (Array.isArray(rows)) {
+      sessionStore.mediosRetiroPro = rows;
+      return rows;
+    }
+  } catch (_e) {}
+
+  return sessionStore.mediosRetiroPro || [];
+}
+
+export async function guardarMedioRetiroProfesional({
+  tipo_medio,
+  entidad,
+  tipo_cuenta = '',
+  numero_cuenta_o_llave,
+  titular,
+  tipo_documento = 'CC',
+  numero_documento = '',
+}) {
+  const proId =
+    sessionStore.proUser?.usuario_id ||
+    sessionStore.userId ||
+    sessionStore.proUser?.id ||
+    null;
+  if (!proId) {
+    throw new Error('Debes iniciar sesión como profesional para vincular tu medio de retiro.');
   }
-  const saldoActual = Number(sessionStore.wallet?.saldo_disponible_cop) || 0;
-  if (monto > saldoActual) {
+
+  const tipoClean = String(tipo_medio || '').trim().toUpperCase();
+  const entidadClean = String(
+    entidad ||
+      (tipoClean === 'NEQUI'
+        ? 'Nequi'
+        : tipoClean === 'DAVIPLATA'
+        ? 'DaviPlata'
+        : tipoClean === 'BRE_B'
+        ? 'Llave Bre-B'
+        : '')
+  ).trim();
+  const cuentaClean = String(numero_cuenta_o_llave || '').trim();
+  const titularClean = String(titular || '').trim();
+
+  if (!tipoClean || !entidadClean || !cuentaClean || !titularClean) {
     throw new Error(
-      `El monto supera tu saldo disponible (${formatCOP(saldoActual)} COP).`
+      'Completa el tipo de cuenta, entidad, número de cuenta o llave y nombre del titular.'
     );
   }
-  if (!tarjeta) {
-    throw new Error('Selecciona o agrega una tarjeta de retiro antes de continuar.');
+
+  const payload = {
+    tipo_medio: tipoClean,
+    entidad: entidadClean,
+    tipo_cuenta: tipo_cuenta ? String(tipo_cuenta).trim() : null,
+    numero_cuenta_o_llave: cuentaClean,
+    titular: titularClean,
+    tipo_documento: String(tipo_documento || 'CC').trim().toUpperCase(),
+    numero_documento: numero_documento ? String(numero_documento).trim() : null,
+  };
+
+  const apiRes = await callBackendApi(`/wallet/${proId}/payout-accounts`, 'POST', payload).catch(
+    () => null
+  );
+
+  if (apiRes?.exito && apiRes.medio_retiro) {
+    sessionStore.mediosRetiroPro = [
+      apiRes.medio_retiro,
+      ...(sessionStore.mediosRetiroPro || []).filter((m) => m.id !== apiRes.medio_retiro.id),
+    ];
+    return apiRes.medio_retiro;
   }
 
-  const proId = sessionStore.proUser?.usuario_id || sessionStore.proUser?.id || 2;
-  const nuevoSaldo = saldoActual - monto;
-  const ref = `RET-${Date.now()}`;
+  // Respaldo directo en Supabase
+  await SupabaseRepository.patch(
+    'medios_retiro_profesional',
+    `profesional_id=eq.${encodeURIComponent(proId)}`,
+    { es_principal: false }
+  ).catch(() => {});
 
-  const etiquetaTarjeta = tarjeta.alias_tarjeta
-    ? `${tarjeta.alias_tarjeta} (${tarjeta.marca || 'Mastercard'} •••• ${tarjeta.ultimos_4 || '0000'})`
-    : `${tarjeta.marca || 'Mastercard'} •••• ${tarjeta.ultimos_4 || '0000'}`;
+  const savedRows = await SupabaseRepository.insert('medios_retiro_profesional', {
+    profesional_id: Number(proId),
+    ...payload,
+    es_principal: true,
+  }).catch(() => null);
+
+  const nuevoMedio =
+    Array.isArray(savedRows) && savedRows[0]
+      ? savedRows[0]
+      : { id: `payout-acc-${Date.now()}`, profesional_id: proId, ...payload, es_principal: true };
+
+  sessionStore.mediosRetiroPro = [nuevoMedio, ...(sessionStore.mediosRetiroPro || [])];
+  return nuevoMedio;
+}
+
+export async function liberarSaldoRetenidoPorServicioCompletado(solicitud) {
+  if (!solicitud?.codigo_reserva || !solicitud?.profesional_id) return null;
+  const netCop = Number(solicitud.ganancia_neta_profesional_cop || 0);
+  const apiRes = await callBackendApi(
+    `/bookings/${encodeURIComponent(solicitud.codigo_reserva)}/complete-release`,
+    'POST',
+    {
+      profesional_id: solicitud.profesional_id,
+      monto_neto_cop: netCop > 0 ? netCop : null,
+    }
+  ).catch(() => null);
+
+  if (apiRes?.exito) {
+    sessionStore.wallet.saldo_retenido_cop = Number(apiRes.saldo_retenido_cop) || 0;
+    sessionStore.wallet.saldo_disponible_cop = Number(apiRes.saldo_disponible_cop) || 0;
+    return apiRes;
+  }
+
+  return SupabaseRepository.rpc('liberar_saldo_retenido_servicio', {
+    p_booking_code: solicitud.codigo_reserva,
+    p_profesional_id: Number(solicitud.profesional_id),
+    p_monto_neto_cop: Math.max(0, Math.round(netCop)),
+  }).catch(() => null);
+}
+
+export async function solicitarRetiroDineroProfesional({
+  montoCop,
+  tarjeta = null,
+  medioRetiro = null,
+  forceFail = false,
+}) {
+  const monto = Number(String(montoCop ?? '').replace(/\D/g, ''));
+  if (!Number.isFinite(monto) || !Number.isInteger(monto) || monto < 10000) {
+    throw new Error('El monto mínimo a retirar es $10.000 COP.');
+  }
+  if (!medioRetiro && !tarjeta) {
+    throw new Error(
+      'Vincula primero un medio de retiro (Cuenta bancaria, Nequi, DaviPlata o llave Bre-B).'
+    );
+  }
+
+  const proId =
+    sessionStore.proUser?.usuario_id ||
+    sessionStore.userId ||
+    sessionStore.proUser?.id ||
+    null;
+  if (!proId) {
+    throw new Error('Debes iniciar sesión como profesional para solicitar un retiro.');
+  }
+
+  const { walletProId, saldoDisponibleCop: saldoRealDb, walletRow } =
+    await obtenerSaldoRealProfesionalDesdeSupabase(proId);
+  const targetProId = Number(walletProId || proId);
+
+  if (monto > saldoRealDb) {
+    sessionStore.wallet.saldo_disponible_cop = saldoRealDb;
+    throw new Error(
+      `Saldo insuficiente. Tu saldo disponible real es ${formatCOP(
+        saldoRealDb
+      )} COP y solicitaste retirar ${formatCOP(monto)} COP.`
+    );
+  }
+
+  const destinoTipo = medioRetiro?.tipo_medio || 'CUENTA_BANCARIA';
+  const destinoDetalle = medioRetiro
+    ? `${medioRetiro.entidad} • ${medioRetiro.numero_cuenta_o_llave} (${medioRetiro.titular})`
+    : tarjeta.alias_tarjeta
+    ? `${tarjeta.alias_tarjeta} (${tarjeta.marca || 'Tarjeta'} •••• ${tarjeta.ultimos_4 || '0000'})`
+    : `${tarjeta.marca || 'Tarjeta'} •••• ${tarjeta.ultimos_4 || '0000'}`;
+
+  // 1. Procesamiento atómico con el Simulador Interno de Payouts en el Backend
+  const apiRes = await callBackendApi(`/wallet/${targetProId}/payouts`, 'POST', {
+    monto_cop: monto,
+    destino_tipo: destinoTipo,
+    destino_detalle: destinoDetalle,
+    force_fail: Boolean(forceFail),
+    delay_ms: 450,
+  }).catch(() => null);
+
+  if (apiRes?.exito && apiRes.retiro) {
+    sessionStore.wallet.saldo_disponible_cop = Number(apiRes.saldo_disponible_cop) || 0;
+    if (apiRes.saldo_retenido_cop !== undefined) {
+      sessionStore.wallet.saldo_retenido_cop = Number(apiRes.saldo_retenido_cop) || 0;
+    }
+    if (!sessionStore.saldosPorProfesional) sessionStore.saldosPorProfesional = {};
+    sessionStore.saldosPorProfesional[String(targetProId)] = sessionStore.wallet.saldo_disponible_cop;
+    return {
+      exito: true,
+      estado: apiRes.retiro.estado || apiRes.estado || 'APROBADO',
+      referencia:
+        apiRes.referencia_simulada || apiRes.retiro.referencia_simulada || apiRes.retiro.referencia,
+      motivoFallo: apiRes.motivo_fallo || apiRes.retiro.motivo_fallo || null,
+      reintegrado: Boolean(apiRes.reintegrado || apiRes.retiro.estado === 'FALLIDO'),
+      nuevoSaldo: sessionStore.wallet.saldo_disponible_cop,
+      monto,
+      retiro: apiRes.retiro,
+    };
+  }
+
+  // 2. Respaldo RPC atómico en Supabase (`solicitar_retiro_simulado` + `finalizar_retiro_simulado`)
+  const ref = `SIM-PAYOUT-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
+  const debeFallar = Boolean(forceFail) || monto === 11111;
+  const rpcStart = await SupabaseRepository.rpc('solicitar_retiro_simulado', {
+    p_profesional_id: targetProId,
+    p_monto_cop: monto,
+    p_destino_tipo: destinoTipo,
+    p_destino_detalle: destinoDetalle,
+    p_referencia_simulada: ref,
+  }).catch(() => null);
+
+  let nuevoSaldo = debeFallar ? saldoRealDb : saldoRealDb - monto;
+  let estadoRetiro = debeFallar ? 'FALLIDO' : 'APROBADO';
+  const motivoFallo = debeFallar
+    ? 'Transferencia rechazada por entidad destino [Simulación controlada].'
+    : null;
+
+  if (rpcStart && rpcStart.referencia_simulada) {
+    const rpcEnd = await SupabaseRepository.rpc('finalizar_retiro_simulado', {
+      p_referencia_simulada: ref,
+      p_estado_final: estadoRetiro,
+      p_motivo_fallo: motivoFallo,
+    }).catch(() => null);
+    if (rpcEnd && rpcEnd.saldo_disponible_cop !== undefined) {
+      nuevoSaldo = Number(rpcEnd.saldo_disponible_cop);
+    }
+  } else {
+    await SupabaseRepository.insert('retiros_profesional', {
+      profesional_id: targetProId,
+      marca_tarjeta: destinoTipo,
+      ultimos_4: destinoDetalle.replace(/\D/g, '').slice(-4) || '0000',
+      monto_cop: monto,
+      estado: estadoRetiro,
+      referencia: ref,
+      destino_tipo: destinoTipo,
+      destino_detalle: destinoDetalle,
+      referencia_simulada: ref,
+      motivo_fallo: motivoFallo,
+      proveedor_payout: 'MOCK_INTERNAL',
+    }).catch(() =>
+      SupabaseRepository.insert('retiros_profesional', {
+        profesional_id: targetProId,
+        marca_tarjeta: destinoTipo,
+        ultimos_4: destinoDetalle.replace(/\D/g, '').slice(-4) || '0000',
+        monto_cop: monto,
+        estado: estadoRetiro === 'APROBADO' ? 'PROCESADO' : 'RECHAZADO',
+        referencia: ref,
+      }).catch(() => {})
+    );
+
+    await SupabaseRepository.insert(
+      'billetera_profesional',
+      {
+        profesional_id: targetProId,
+        saldo_disponible_cop: nuevoSaldo,
+        total_recargado_cop: Number(walletRow?.total_recargado_cop) || 0,
+        total_comisiones_pagadas_cop: Number(walletRow?.total_comisiones_pagadas_cop) || 0,
+        recarga_minima_cop: 10000,
+        updated_at: new Date().toISOString(),
+      },
+      'profesional_id'
+    ).catch(() => {});
+  }
 
   sessionStore.wallet.saldo_disponible_cop = nuevoSaldo;
+  if (!sessionStore.saldosPorProfesional) sessionStore.saldosPorProfesional = {};
+  sessionStore.saldosPorProfesional[String(targetProId)] = nuevoSaldo;
+
   const txRetiro = {
     id: ref,
     tipo: 'retiro',
     monto_cop: monto,
     signo: -1,
-    saldo_anterior_cop: saldoActual,
+    saldo_anterior_cop: saldoRealDb,
     saldo_posterior_cop: nuevoSaldo,
-    estado: 'PROCESADO',
+    estado: estadoRetiro === 'APROBADO' ? 'APPROVED' : 'REJECTED',
     referencia: ref,
-    metodo_pago: etiquetaTarjeta,
-    descripcion: `Retiro a ${etiquetaTarjeta}`,
+    metodo_pago: destinoDetalle,
+    descripcion:
+      estadoRetiro === 'APROBADO'
+        ? `Retiro aprobado (${ref}) hacia ${destinoDetalle}`
+        : `Retiro fallido (${ref}) — Reintegrado a saldo disponible`,
     creado_en: new Date().toLocaleString('es-CO', { dateStyle: 'short', timeStyle: 'short' }),
   };
-  sessionStore.wallet.transacciones.unshift(txRetiro);
+  sessionStore.wallet.transacciones = [
+    txRetiro,
+    ...(sessionStore.wallet.transacciones || []).filter((t) => t.referencia !== ref),
+  ];
 
-  await SupabaseRepository.insert('retiros_profesional', {
-    profesional_id: Number(proId),
-    marca_tarjeta: tarjeta.marca || 'Mastercard',
-    ultimos_4: tarjeta.ultimos_4 || '0000',
-    monto_cop: monto,
-    estado: 'PROCESADO',
-    referencia: ref,
+  await agregarNotificacionTiempoReal('profesional', {
+    usuario_id: targetProId,
+    titulo: estadoRetiro === 'APROBADO' ? 'Retiro aprobado' : 'Retiro fallido — Saldo reintegrado',
+    mensaje:
+      estadoRetiro === 'APROBADO'
+        ? `Tu retiro ${ref} por ${formatCOP(monto)} COP hacia ${destinoDetalle} fue APROBADO.`
+        : `Tu retiro ${ref} falló (${motivoFallo}). Reintegramos ${formatCOP(monto)} COP a tu saldo disponible.`,
+    tipo: estadoRetiro === 'APROBADO' ? 'PRO_RECHARGE_APPROVED' : 'PRO_RECHARGE_REJECTED',
+    registrarEnChat: false,
   }).catch(() => {});
 
-  await SupabaseRepository.insert(
-    'billetera_profesional',
-    {
-      profesional_id: Number(proId),
-      saldo_disponible_cop: nuevoSaldo,
-      updated_at: new Date().toISOString(),
-    },
-    'profesional_id'
-  ).catch(() => {});
+  return {
+    exito: true,
+    estado: estadoRetiro,
+    referencia: ref,
+    motivoFallo,
+    reintegrado: estadoRetiro === 'FALLIDO',
+    nuevoSaldo,
+    monto,
+  };
+}
 
-  return { exito: true, referencia: ref, nuevoSaldo, monto };
+export async function resolverRetiroProfesionalAdmin({
+  retiroId,
+  referencia = null,
+  nuevoEstado = 'PROCESADO',
+  observacion = '',
+}) {
+  const estadoUpper = String(nuevoEstado || '').toUpperCase();
+  if (!['PROCESADO', 'RECHAZADO'].includes(estadoUpper)) {
+    throw new Error('El estado de resolución debe ser PROCESADO o RECHAZADO.');
+  }
+
+  const targetKey = retiroId || referencia;
+  const apiRes = await callBackendApi(`/wallet/withdrawals/${encodeURIComponent(targetKey)}/resolve`, 'POST', {
+    nuevo_estado: estadoUpper,
+    observacion,
+  }).catch(() => null);
+  if (apiRes?.exito) return apiRes;
+
+  const rpcRes = await SupabaseRepository.rpc('resolver_retiro_profesional', {
+    p_retiro_id: retiroId ? Number(retiroId) : null,
+    p_referencia: referencia || null,
+    p_nuevo_estado: estadoUpper,
+    p_observacion: observacion || '',
+  });
+  return rpcRes;
 }
 
 export async function calificarServicioFinalizado({
@@ -1225,15 +1574,18 @@ export async function calificarServicioFinalizado({
   calificacion = 5,
   comentario = '',
 }) {
+  if (!solicitud?.profesional_id) {
+    throw new Error('No se encontró el profesional asociado a este servicio.');
+  }
   const resena = {
     id: `rev-${Date.now()}`,
     codigo_reserva: solicitud?.codigo_reserva || null,
     servicio_id: solicitud?.servicio_id || null,
-    profesional_id: solicitud?.profesional_id || 2,
+    profesional_id: Number(solicitud.profesional_id),
     cliente_id: solicitud?.cliente_id || getCurrentUserId(),
     cliente_nombre: sessionStore.clientUser?.nombre_completo || 'Cliente',
-    calificacion: Number(calificacion) || 5,
-    comentario: String(comentario || '').trim() || 'Excelente servicio.',
+    calificacion: Math.max(1, Math.min(5, Math.round(Number(calificacion) || 5))),
+    comentario: String(comentario || '').trim() || 'Servicio completado.',
     created_at: new Date().toISOString(),
   };
 

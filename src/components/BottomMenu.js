@@ -1,13 +1,10 @@
 /**
  * Archivo: src/components/BottomMenu.js
- * Bottom Navbar Flotante con Efecto Glassmorphism Limpio y Animaciones Fluidas:
- * - Halo difuminado inferior en alabastro (LinearGradient) que disuelve suavemente las tarjetas
- *   al desplazarse detrás del dock (evita cortes blancos o franjas bruscas bajo la barra).
- * - Vidrio esmerilado nativo con BlurView en iOS y cristal esmerilado multicapa en Android
- *   sin artefactos de recorte ni sombras sucias de elevation.
- * - Indicador activo deslizante (Animated.spring) que recuerda la última pestaña para deslizarse
- *   suavemente incluso entre pantallas distintas del Stack (ej. Inicio -> Perfil).
- * - Micro-elevación y escala suave en el ícono seleccionado + feedback táctil spring.
+ * Navegación Inferior Rediseñada — Minimalista, Elegante y Responsive:
+ * - Iconografía vectorial unificada (AppIcon / Ionicons) con transición outline -> filled al seleccionar.
+ * - Indicador activo deslizante (Animated.spring) + barra acento superior sutil en Verde Salvia.
+ * - Conserva estrictamente la paleta oficial BeautyFlash y las 5 opciones del profesional
+ *   (Inicio, Servicios, Agenda, Pagos, Perfil) y 4 del cliente (Inicio, Explorar, Agenda, Perfil).
  */
 import React, { useEffect, useRef, useState } from 'react';
 import {
@@ -22,16 +19,15 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlurView } from 'expo-blur';
 import { LinearGradient } from 'expo-linear-gradient';
-import { Feather } from '@expo/vector-icons';
 import { colors, sessionStore } from '../theme/colors';
+import AppIcon from './ui/AppIcon';
 
-// Memoria de última pestaña activa por rol para lograr transición continua entre pantallas del Stack
 const lastTabIndexByRole = {
   cliente: 0,
   profesional: 0,
 };
 
-function GlassNavTab({ tab, active, onPress, compact }) {
+function NavTabItem({ tab, active, onPress, compact }) {
   const pressScale = useRef(new Animated.Value(1)).current;
   const activeProgress = useRef(new Animated.Value(active ? 1 : 0)).current;
 
@@ -39,31 +35,26 @@ function GlassNavTab({ tab, active, onPress, compact }) {
     Animated.spring(activeProgress, {
       toValue: active ? 1 : 0,
       useNativeDriver: true,
-      speed: 22,
-      bounciness: 6,
+      speed: 24,
+      bounciness: 5,
     }).start();
   }, [active, activeProgress]);
 
   const iconScale = activeProgress.interpolate({
     inputRange: [0, 1],
-    outputRange: [1, 1.09],
+    outputRange: [1, 1.08],
   });
 
   const iconLift = activeProgress.interpolate({
     inputRange: [0, 1],
-    outputRange: [0, -1.5],
-  });
-
-  const dotScale = activeProgress.interpolate({
-    inputRange: [0, 1],
-    outputRange: [0.01, 1],
+    outputRange: [0, -1],
   });
 
   const handlePressIn = () => {
     Animated.spring(pressScale, {
-      toValue: 0.91,
+      toValue: 0.92,
       useNativeDriver: true,
-      speed: 42,
+      speed: 44,
       bounciness: 4,
     }).start();
   };
@@ -72,8 +63,8 @@ function GlassNavTab({ tab, active, onPress, compact }) {
     Animated.spring(pressScale, {
       toValue: 1,
       useNativeDriver: true,
-      speed: 32,
-      bounciness: 6,
+      speed: 34,
+      bounciness: 5,
     }).start();
   };
 
@@ -93,10 +84,11 @@ function GlassNavTab({ tab, active, onPress, compact }) {
             transform: [{ translateY: iconLift }, { scale: iconScale }],
           }}
         >
-          <Feather
+          <AppIcon
             name={tab.icon}
             size={compact ? 21 : 22}
             color={active ? colors.accent : colors.textGray}
+            filled={active}
           />
         </Animated.View>
 
@@ -112,16 +104,6 @@ function GlassNavTab({ tab, active, onPress, compact }) {
         >
           {tab.label}
         </Text>
-
-        <Animated.View
-          style={[
-            styles.activeDot,
-            {
-              opacity: activeProgress,
-              transform: [{ scale: dotScale }],
-            },
-          ]}
-        />
       </Animated.View>
     </Pressable>
   );
@@ -139,21 +121,21 @@ export default function BottomMenu({ activeTab = 'Inicio', navigation }) {
   const tabs = isPro
     ? [
         { key: 'Inicio', label: 'Inicio', icon: 'home', route: 'ProDashboard' },
-        { key: 'Servicios', label: 'Servicios', icon: 'grid', route: 'Servicios' },
+        { key: 'Servicios', label: 'Servicios', icon: 'services', route: 'Servicios' },
         { key: 'Agenda', label: 'Agenda', icon: 'calendar', route: 'Agenda' },
-        { key: 'Pagos', label: 'Pagos', icon: 'credit-card', route: 'Billetera' },
-        { key: 'Mi Perfil', label: 'Perfil', icon: 'user', route: 'Profile' },
+        { key: 'Pagos', label: 'Pagos', icon: 'wallet', route: 'Billetera' },
+        { key: 'Mi Perfil', label: 'Perfil', icon: 'profile', route: 'Profile' },
       ]
     : [
         { key: 'Inicio', label: 'Inicio', icon: 'home', route: 'Home' },
-        { key: 'Servicios', label: 'Explorar', icon: 'compass', route: 'AllCategories' },
+        { key: 'Servicios', label: 'Explorar', icon: 'explore', route: 'AllCategories' },
         { key: 'Agenda', label: 'Agenda', icon: 'calendar', route: 'Agenda' },
-        { key: 'Mi Perfil', label: 'Perfil', icon: 'user', route: 'Profile' },
+        { key: 'Mi Perfil', label: 'Perfil', icon: 'profile', route: 'Profile' },
       ];
 
   const activeIndex = Math.max(
     0,
-    tabs.findIndex((t) => t.key === activeTab)
+    tabs.findIndex((t) => t.key === activeTab || t.label === activeTab)
   );
 
   const [barInnerWidth, setBarInnerWidth] = useState(0);
@@ -164,14 +146,14 @@ export default function BottomMenu({ activeTab = 'Inicio', navigation }) {
     Animated.spring(pillAnim, {
       toValue: activeIndex,
       useNativeDriver: true,
-      tension: 125,
-      friction: 16,
+      tension: 130,
+      friction: 17,
     }).start();
     lastTabIndexByRole[roleKey] = activeIndex;
   }, [activeIndex, pillAnim, roleKey]);
 
   const slotWidth = barInnerWidth > 0 ? barInnerWidth / tabs.length : 0;
-  const pillInset = isSmallPhone ? 4 : 6;
+  const pillInset = isSmallPhone ? 3 : 5;
   const pillWidth = Math.max(0, slotWidth - pillInset * 2);
 
   const pillTranslateX = pillAnim.interpolate({
@@ -180,12 +162,12 @@ export default function BottomMenu({ activeTab = 'Inicio', navigation }) {
   });
 
   const handleTabPress = (tab, idx) => {
-    if (tab.key === activeTab) return;
+    if (idx === activeIndex) return;
     Animated.spring(pillAnim, {
       toValue: idx,
       useNativeDriver: true,
-      tension: 135,
-      friction: 16,
+      tension: 140,
+      friction: 17,
     }).start();
     lastTabIndexByRole[roleKey] = idx;
     navigation.navigate(tab.route);
@@ -195,16 +177,16 @@ export default function BottomMenu({ activeTab = 'Inicio', navigation }) {
 
   return (
     <View pointerEvents="box-none" style={styles.rootOverlay}>
-      {/* Desvanecido suave alabastro para disolver las tarjetas al pasar detrás del navbar */}
+      {/* Desvanecido suave alabastro para transiciones limpias bajo la barra */}
       <LinearGradient
         pointerEvents="none"
         colors={[
           'rgba(248, 248, 246, 0)',
-          'rgba(248, 248, 246, 0.78)',
-          'rgba(248, 248, 246, 0.96)',
+          'rgba(248, 248, 246, 0.82)',
+          'rgba(248, 248, 246, 0.98)',
         ]}
-        locations={[0, 0.52, 1]}
-        style={[styles.bottomFade, { height: 96 + bottomOffset }]}
+        locations={[0, 0.55, 1]}
+        style={[styles.bottomFade, { height: 92 + bottomOffset }]}
       />
 
       <View
@@ -220,21 +202,20 @@ export default function BottomMenu({ activeTab = 'Inicio', navigation }) {
         <View
           style={[
             styles.glassOuterRing,
-            isTablet && { maxWidth: 450, alignSelf: 'center', width: '100%' },
+            isTablet && { maxWidth: 460, alignSelf: 'center', width: '100%' },
           ]}
         >
           <View style={styles.glassShell}>
             {Platform.OS === 'ios' ? (
-              <BlurView intensity={58} tint="light" style={StyleSheet.absoluteFill} />
+              <BlurView intensity={62} tint="light" style={StyleSheet.absoluteFill} />
             ) : null}
 
-            {/* Superficie cristalina esmerilada con reflejo especular superior */}
             <LinearGradient
               pointerEvents="none"
               colors={
                 Platform.OS === 'ios'
-                  ? ['rgba(255, 255, 255, 0.68)', 'rgba(248, 248, 246, 0.78)']
-                  : ['rgba(255, 255, 255, 0.92)', 'rgba(244, 244, 240, 0.88)']
+                  ? ['rgba(255, 255, 255, 0.72)', 'rgba(248, 248, 246, 0.84)']
+                  : ['rgba(255, 255, 255, 0.96)', 'rgba(248, 248, 246, 0.94)']
               }
               start={{ x: 0, y: 0 }}
               end={{ x: 0, y: 1 }}
@@ -250,17 +231,19 @@ export default function BottomMenu({ activeTab = 'Inicio', navigation }) {
                 <Animated.View
                   pointerEvents="none"
                   style={[
-                    styles.slidingPill,
+                    styles.slidingIndicatorWrap,
                     {
                       width: pillWidth,
                       transform: [{ translateX: pillTranslateX }],
                     },
                   ]}
-                />
+                >
+                  <View style={styles.slidingPillBg} />
+                </Animated.View>
               ) : null}
 
               {tabs.map((tab, idx) => (
-                <GlassNavTab
+                <NavTabItem
                   key={tab.key}
                   tab={tab}
                   active={idx === activeIndex}
@@ -294,15 +277,15 @@ const styles = StyleSheet.create({
     width: '100%',
   },
   glassOuterRing: {
-    borderRadius: 28,
+    borderRadius: 26,
     padding: 1,
-    backgroundColor: 'rgba(20, 20, 19, 0.08)',
+    backgroundColor: 'rgba(20, 20, 19, 0.07)',
     ...Platform.select({
       ios: {
         shadowColor: '#141413',
-        shadowOffset: { width: 0, height: 8 },
-        shadowOpacity: 0.1,
-        shadowRadius: 18,
+        shadowOffset: { width: 0, height: 6 },
+        shadowOpacity: 0.08,
+        shadowRadius: 16,
       },
       android: {
         elevation: 0,
@@ -310,16 +293,16 @@ const styles = StyleSheet.create({
     }),
   },
   glassShell: {
-    borderRadius: 27,
+    borderRadius: 25,
     overflow: 'hidden',
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.92)',
+    borderColor: 'rgba(255, 255, 255, 0.94)',
   },
   glassTopHighlight: {
     position: 'absolute',
     top: 0,
-    left: 18,
-    right: 18,
+    left: 20,
+    right: 20,
     height: 1,
     backgroundColor: 'rgba(255, 255, 255, 0.98)',
   },
@@ -330,15 +313,18 @@ const styles = StyleSheet.create({
     paddingHorizontal: 4,
     position: 'relative',
   },
-  slidingPill: {
+  slidingIndicatorWrap: {
     position: 'absolute',
-    top: 6,
-    bottom: 6,
+    top: 5,
+    bottom: 5,
     left: 0,
-    borderRadius: 22,
-    backgroundColor: 'rgba(45, 90, 76, 0.10)',
-    borderWidth: 1,
-    borderColor: 'rgba(45, 90, 76, 0.08)',
+    alignItems: 'center',
+  },
+  slidingPillBg: {
+    flex: 1,
+    width: '100%',
+    borderRadius: 19,
+    backgroundColor: 'rgba(45, 90, 76, 0.09)',
   },
   tabTouch: {
     flex: 1,
@@ -350,16 +336,16 @@ const styles = StyleSheet.create({
   tabInner: {
     alignItems: 'center',
     justifyContent: 'center',
-    minHeight: 46,
+    minHeight: 44,
     paddingHorizontal: 2,
   },
   tabLabel: {
-    fontSize: 12,
-    marginTop: 3,
+    fontSize: 11.5,
+    marginTop: 4,
     letterSpacing: 0.1,
   },
   tabLabelCompact: {
-    fontSize: 11,
+    fontSize: 10.5,
   },
   tabLabelActive: {
     fontWeight: '700',
@@ -368,12 +354,5 @@ const styles = StyleSheet.create({
   tabLabelInactive: {
     fontWeight: '500',
     color: colors.textGray,
-  },
-  activeDot: {
-    width: 4,
-    height: 4,
-    borderRadius: 2,
-    backgroundColor: colors.accent,
-    marginTop: 2,
   },
 });

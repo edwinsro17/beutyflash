@@ -1,43 +1,91 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   Text,
   View,
   ScrollView,
   RefreshControl,
   Image,
-  Switch,
   ActivityIndicator,
   StatusBar,
+  StyleSheet,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Feather } from '@expo/vector-icons';
 import {
   colors,
   sessionStore,
   formatCOP,
   ESTADOS_SOLICITUD_OFICIALES,
   obtenerSolicitudActiva,
+  calcularMetricasRealesProfesional,
   responderSolicitudPorProfesional,
+  iniciarRutaProfesional,
   iniciarServicioConCronometro,
   sincronizarBilleteraDesdeSupabase,
   sincronizarEstadoDesdeSupabase,
   obtenerUbicacionExactaGPS,
 } from '../theme/colors';
 import { SupabaseRepository } from '../repositories/SupabaseRepository';
+import { subscribeProfessionalRealtime } from '../services/supabaseRealtime';
 import { useSupabaseSync } from '../hooks/useSupabaseSync';
 import { useResponsiveLayout } from '../hooks/useResponsiveLayout';
+import AppIcon from '../components/ui/AppIcon';
 import ValidationModal from '../components/ui/ValidationModal';
-import EmptyStateCard from '../components/ui/EmptyStateCard';
 import BottomMenu from '../components/BottomMenu';
 import { FadeInView, ScalePressable } from '../components/ui/AnimatedPrimitives';
+import {
+  ProDashboardHeader,
+  AvailabilityControlCard,
+  EarningsHeroCard,
+  StatsCompactGrid,
+  ProRequestCard,
+} from '../components/pro/ProDashboardWidgets';
+
+function obtenerBadgeEstadoActividad(item) {
+  const est = String(item?.estado || '');
+  if (est === ESTADOS_SOLICITUD_OFICIALES.FINALIZADA) {
+    const pagado = Boolean(item?.pago_completado || item?.efectivo_confirmado);
+    return pagado
+      ? { label: 'Pagada', bg: colors.accentSoft, fg: colors.accent }
+      : { label: 'Por cobrar', bg: colors.bronzeSoft, fg: colors.bronze };
+  }
+  if (est === ESTADOS_SOLICITUD_OFICIALES.EN_SERVICIO) {
+    return { label: 'En servicio', bg: colors.accentSoft, fg: colors.accent };
+  }
+  if (
+    est === ESTADOS_SOLICITUD_OFICIALES.CONFIRMADA_POR_CLIENTE ||
+    est === ESTADOS_SOLICITUD_OFICIALES.EN_CAMINO
+  ) {
+    return {
+      label: est === ESTADOS_SOLICITUD_OFICIALES.EN_CAMINO ? 'En camino' : 'Confirmada',
+      bg: colors.accentSoft,
+      fg: colors.accent,
+    };
+  }
+  if (est === ESTADOS_SOLICITUD_OFICIALES.ACEPTADA_POR_PRO) {
+    return { label: 'Aceptada', bg: colors.bronzeSoft, fg: colors.bronze };
+  }
+  if (est === ESTADOS_SOLICITUD_OFICIALES.PENDIENTE_ACEPTACION_PRO) {
+    return { label: 'Pendiente', bg: colors.bronzeSoft, fg: colors.bronze };
+  }
+  if (est === ESTADOS_SOLICITUD_OFICIALES.RECHAZADA_POR_PRO) {
+    return { label: 'Rechazada', bg: colors.dangerSoft, fg: colors.danger };
+  }
+  if (est === ESTADOS_SOLICITUD_OFICIALES.CANCELADA) {
+    return { label: 'Cancelada', bg: colors.dangerSoft, fg: colors.danger };
+  }
+  return { label: est || 'Registrada', bg: colors.surfaceMuted, fg: colors.textGray };
+}
 
 export default function ProDashboardScreen({ navigation }) {
   const layout = useResponsiveLayout();
   const pro = sessionStore.proUser;
+  const proUid = pro?.usuario_id || sessionStore.userId || pro?.id || null;
+
   const [disponible, setDisponible] = useState(pro.disponible !== false);
   const [guardandoDisp, setGuardandoDisp] = useState(false);
   const [procesandoCodigo, setProcesandoCodigo] = useState(null);
   const [refrescando, setRefrescando] = useState(false);
+  const [periodoGanancias, setPeriodoGanancias] = useState('hoy'); // 'hoy' | 'semana' | 'mes'
   const [avisoToma, setAvisoToma] = useState('');
   const [modalAlert, setModalAlert] = useState({
     visible: false,
@@ -46,22 +94,35 @@ export default function ProDashboardScreen({ navigation }) {
     message: '',
     showRechargeAction: false,
   });
-  const [, setTick] = useState(0);
+  const [syncTick, setSyncTick] = useState(0);
 
-  const refrescar = useCallback(() => setTick((t) => t + 1), []);
+  const refrescar = useCallback(() => setSyncTick((t) => t + 1), []);
   useSupabaseSync('profesional', refrescar);
 
   useEffect(() => {
-    sincronizarBilleteraDesdeSupabase().then(refrescar).catch(() => {});
+    sincronizarBilleteraDesdeSupabase(proUid).then(refrescar).catch(() => {});
+    sincronizarEstadoDesdeSupabase('profesional').then(refrescar).catch(() => {});
     obtenerUbicacionExactaGPS('profesional').then(refrescar).catch(() => {});
-  }, [refrescar]);
+  }, [proUid, refrescar]);
+
+  useEffect(() => {
+    if (!proUid) return undefined;
+    return subscribeProfessionalRealtime(proUid, () => {
+      Promise.all([
+        sincronizarEstadoDesdeSupabase('profesional'),
+        sincronizarBilleteraDesdeSupabase(proUid),
+      ])
+        .then(refrescar)
+        .catch(() => {});
+    });
+  }, [proUid, refrescar]);
 
   const handlePullRefresh = async () => {
     setRefrescando(true);
     try {
       await Promise.all([
         sincronizarEstadoDesdeSupabase('profesional'),
-        sincronizarBilleteraDesdeSupabase(),
+        sincronizarBilleteraDesdeSupabase(proUid),
       ]);
       refrescar();
     } finally {
@@ -105,6 +166,11 @@ export default function ProDashboardScreen({ navigation }) {
     }
   };
 
+  const metricas = useMemo(() => {
+    void syncTick;
+    return calcularMetricasRealesProfesional(proUid);
+  }, [proUid, syncTick]);
+
   const bookingsActivos = sessionStore.bookings || [];
   const solicitudEnCurso =
     bookingsActivos.find((b) =>
@@ -121,25 +187,19 @@ export default function ProDashboardScreen({ navigation }) {
   );
 
   const solicitud = solicitudEnCurso || obtenerSolicitudActiva();
-
-  const hoyIso = new Date().toISOString().slice(0, 10);
-  const citasHoyUnicas = new Set();
-  [...bookingsActivos, ...(sessionStore.historialCompletadas || [])].forEach((b) => {
-    if (!b || !b.codigo_reserva) return;
-    const fechaCita = String(b.fecha_programada || b.created_at || '');
-    if (
-      fechaCita.toLowerCase() === 'hoy' ||
-      fechaCita.startsWith(hoyIso) ||
-      bookingsActivos.some((a) => a.codigo_reserva === b.codigo_reserva)
-    ) {
-      citasHoyUnicas.add(b.codigo_reserva);
-    }
-  });
-
-  const gananciasHoy = Number(pro.ganancias_hoy_cop) || 0;
-  const citasHoy = citasHoyUnicas.size;
+  const saldoBilletera = Number(sessionStore.wallet?.saldo_disponible_cop) || 0;
   const notificaciones = sessionStore.notificacionesProfesional || [];
   const noLeidas = notificaciones.filter((n) => !n.leida).length;
+
+  const gananciaPeriodoMostrar =
+    periodoGanancias === 'hoy'
+      ? metricas.gananciasHoyCop
+      : periodoGanancias === 'semana'
+      ? metricas.gananciasSemanaCop
+      : metricas.gananciasMesCop;
+
+  const serieGraficoActiva =
+    periodoGanancias === 'mes' ? metricas.serie4Semanas || [] : metricas.serie7Dias || [];
 
   const esConfirmadaOEnCamino =
     solicitud &&
@@ -148,6 +208,36 @@ export default function ProDashboardScreen({ navigation }) {
       ESTADOS_SOLICITUD_OFICIALES.CONFIRMADA_POR_CLIENTE,
       ESTADOS_SOLICITUD_OFICIALES.EN_CAMINO,
     ].includes(solicitud.estado);
+
+  const handleIniciarRuta = async (objetivo) => {
+    if (!objetivo || procesandoCodigo) return;
+    setProcesandoCodigo(objetivo.codigo_reserva);
+    try {
+      const res = await iniciarRutaProfesional(objetivo);
+      if (res?.bloqueado) {
+        setModalAlert({
+          visible: true,
+          variant: 'error',
+          title: 'No se pudo iniciar la ruta',
+          message: res.mensaje || 'Espera a que el cliente confirme el servicio.',
+          showRechargeAction: false,
+        });
+        return;
+      }
+      refrescar();
+      navigation.navigate('BookingTracking', { codigo_reserva: objetivo.codigo_reserva });
+    } catch (err) {
+      setModalAlert({
+        visible: true,
+        variant: 'error',
+        title: 'No se pudo iniciar la ruta',
+        message: err.message || 'Verifica tu conexión e inténtalo nuevamente.',
+        showRechargeAction: false,
+      });
+    } finally {
+      setProcesandoCodigo(null);
+    }
+  };
 
   const handleIniciarServicio = async (objetivo) => {
     if (!objetivo || procesandoCodigo) return;
@@ -202,13 +292,13 @@ export default function ProDashboardScreen({ navigation }) {
   };
 
   return (
-    <SafeAreaView className="flex-1 bg-alabaster" edges={['top', 'left', 'right']}>
+    <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
       <StatusBar barStyle="dark-content" backgroundColor={colors.background} />
 
       <ScrollView
         contentContainerStyle={[
           layout.contentContainerStyle,
-          { paddingTop: layout.isSmallPhone ? 8 : 12, paddingBottom: layout.bottomNavPadding },
+          { paddingTop: layout.isSmallPhone ? 10 : 14, paddingBottom: layout.bottomNavPadding },
         ]}
         showsVerticalScrollIndicator={false}
         refreshControl={
@@ -220,182 +310,172 @@ export default function ProDashboardScreen({ navigation }) {
           />
         }
       >
-        {/* Header Profesional */}
-        <View className="flex-row items-center justify-between mb-5">
-          <ScalePressable
-            onPress={() => navigation.navigate('Profile')}
-            className="flex-row items-center gap-3 flex-1 mr-3"
-          >
-            {pro.foto_perfil_url ? (
-              <Image
-                source={{ uri: pro.foto_perfil_url }}
-                className="w-11 h-11 rounded-full border border-hairline"
-              />
-            ) : (
-              <View className="w-11 h-11 rounded-full bg-surface border border-hairline items-center justify-center">
-                <Feather name="briefcase" size={18} color={colors.textDark} />
-              </View>
-            )}
-            <View className="flex-1">
-              <Text className="text-[11px] font-semibold tracking-wider uppercase text-sage">
-                Panel Profesional
-              </Text>
-              <Text className="text-[18px] font-bold text-charcoal tracking-tight" numberOfLines={1}>
-                Hola, {pro.nombre_completo?.split(' ')[0] || 'Especialista'}
-              </Text>
-            </View>
-          </ScalePressable>
+        {/* 1. Encabezado Profesional */}
+        <ProDashboardHeader
+          nombre={pro.nombre_completo || pro.nombre_artistico}
+          fotoUrl={pro.foto_perfil_url}
+          disponible={disponible}
+          noLeidas={noLeidas}
+          onProfilePress={() => navigation.navigate('MiPerfil')}
+          onBellPress={() => navigation.navigate('NotificationsCenter')}
+        />
 
-          <ScalePressable
-            onPress={() => navigation.navigate('NotificationsCenter')}
-            className="w-10 h-10 rounded-full bg-surface border border-hairline items-center justify-center relative"
-          >
-            <Feather name="bell" size={19} color={colors.textDark} />
-            {noLeidas > 0 ? (
-              <View className="absolute top-2 right-2 w-2 h-2 rounded-full bg-sage" />
-            ) : null}
-          </ScalePressable>
-        </View>
+        {/* 2. Control Moderno de Disponibilidad */}
+        <AvailabilityControlCard
+          disponible={disponible}
+          guardando={guardandoDisp}
+          onToggle={handleToggleDisponible}
+        />
 
-        {/* Barra de Disponibilidad */}
-        <View className="flex-row items-center justify-between bg-surface border border-hairline rounded-2xl px-4 py-3 mb-4">
-          <View className="flex-row items-center gap-2.5 flex-1 mr-3">
-            <View
-              className={`w-2.5 h-2.5 rounded-full ${disponible ? 'bg-sage' : 'bg-muted'}`}
-            />
-            <View className="flex-1">
-              <Text className="text-[14px] font-semibold text-charcoal">
-                {disponible ? 'Disponible para citas' : 'Disponibilidad pausada'}
-              </Text>
-              <Text className="text-[11.5px] text-stone">
-                {disponible
-                  ? 'Visible para recibir solicitudes cercanas'
-                  : 'Activa para volver a aparecer a clientes'}
-              </Text>
-            </View>
-          </View>
-          <Switch
-            value={disponible}
-            disabled={guardandoDisp}
-            onValueChange={handleToggleDisponible}
-            trackColor={{ false: colors.border, true: colors.accent }}
-            thumbColor="#FFFFFF"
-          />
-        </View>
+        {/* 3. Hero Card de Ganancias Netas, Saldo Disponible y Gráfico Minimalista */}
+        <EarningsHeroCard
+          periodo={periodoGanancias}
+          onChangePeriodo={setPeriodoGanancias}
+          gananciaCop={gananciaPeriodoMostrar}
+          saldoBilleteraCop={saldoBilletera}
+          serviciosPagados={metricas.serviciosPagados}
+          comisionesMesCop={metricas.comisionesMesCop}
+          serieBarras={serieGraficoActiva}
+          onPressWallet={() => navigation.navigate('Billetera')}
+        />
 
-        {/* KPIs */}
-        <View className="flex-row gap-3 mb-6">
-          <View className="flex-1 bg-surface border border-hairline rounded-2xl p-4">
-            <View className="w-8 h-8 rounded-xl bg-sage-soft items-center justify-center mb-2.5">
-              <Feather name="trending-up" size={16} color={colors.accent} />
-            </View>
-            <Text className="text-[12px] text-stone font-medium">Ganancias hoy</Text>
-            <Text
-              className="text-[19px] font-bold text-charcoal mt-0.5 tracking-tight"
-              numberOfLines={1}
-              adjustsFontSizeToFit
-              minimumFontScale={0.8}
-            >
-              {formatCOP(gananciasHoy)}
-            </Text>
-          </View>
+        {/* 4. Estadísticas Compactas 2x2 */}
+        <StatsCompactGrid
+          citasHoy={metricas.citasHoy}
+          citasPendientes={metricas.citasPendientes}
+          citasConfirmadas={metricas.citasConfirmadas}
+          serviciosCompletados={metricas.serviciosCompletados}
+          pendientesCobro={metricas.pendientesCobro}
+          onPressAgenda={() => navigation.navigate('Agenda')}
+        />
 
-          <View className="flex-1 bg-surface border border-hairline rounded-2xl p-4">
-            <View className="w-8 h-8 rounded-xl bg-bronze-soft items-center justify-center mb-2.5">
-              <Feather name="calendar" size={16} color={colors.bronze} />
-            </View>
-            <Text className="text-[12px] text-stone font-medium">Citas hoy</Text>
-            <Text
-              className="text-[19px] font-bold text-charcoal mt-0.5 tracking-tight"
-              numberOfLines={1}
-            >
-              {citasHoy}
-            </Text>
-          </View>
-        </View>
-
-        {/* Servicio confirmado / en camino */}
+        {/* 5. Servicio Activo / En Progreso */}
         {esConfirmadaOEnCamino ? (
-          <FadeInView className="bg-surface border border-hairline rounded-2xl p-5">
-            <View className="flex-row items-center gap-2 mb-3">
-              <View className="w-8 h-8 rounded-full bg-sage-soft items-center justify-center">
-                <Feather name="check-circle" size={16} color={colors.accent} />
-              </View>
-              <View>
-                <Text className="text-[15.5px] font-bold text-charcoal">Servicio confirmado</Text>
-                <Text className="text-[12px] text-stone">
-                  El cliente fue notificado y espera tu atención
-                </Text>
-              </View>
-            </View>
-
-            <View className="flex-row items-center bg-alabaster rounded-xl p-3.5 mb-3">
-              {solicitud.cliente_foto ? (
-                <Image
-                  source={{ uri: solicitud.cliente_foto }}
-                  className="w-12 h-12 rounded-full"
-                />
-              ) : (
-                <View className="w-12 h-12 rounded-full bg-surface border border-hairline items-center justify-center">
-                  <Feather name="user" size={19} color={colors.textDark} />
+          <FadeInView>
+            <View style={styles.activeCard}>
+              <View style={styles.activeHeader}>
+                <View style={styles.activeBadge}>
+                  <View style={styles.activeDot} />
+                  <Text style={styles.activeBadgeText}>
+                    {solicitud.estado === ESTADOS_SOLICITUD_OFICIALES.ACEPTADA_POR_PRO
+                      ? 'ACEPTADA • ESPERANDO CONFIRMACIÓN'
+                      : 'SERVICIO CONFIRMADO'}
+                  </Text>
                 </View>
-              )}
-              <View className="flex-1 ml-3">
-                <Text className="text-[15px] font-bold text-charcoal">
-                  {solicitud.cliente_nombre}
-                </Text>
-                <Text className="text-[12.5px] text-stone mt-0.5">
-                  {solicitud.servicio_nombre} •{' '}
-                  {solicitud.modalidad === 'local' ? 'En salón' : 'A domicilio'}
-                </Text>
-                <Text className="text-[13px] font-bold text-sage mt-0.5">
-                  {solicitud.hora_programada || 'Programada'} •{' '}
-                  {formatCOP(solicitud.precio_total_cop)}
+
+                <ScalePressable
+                  onPress={() =>
+                    navigation.navigate('ChatScreen', { codigo_reserva: solicitud.codigo_reserva })
+                  }
+                  style={styles.chatIconBtn}
+                  accessibilityLabel="Abrir chat con cliente"
+                >
+                  <AppIcon name="chat" size={17} color={colors.textDark} />
+                </ScalePressable>
+              </View>
+
+              <View style={styles.activeClientRow}>
+                {solicitud.cliente_foto ? (
+                  <Image source={{ uri: solicitud.cliente_foto }} style={styles.activeAvatar} />
+                ) : (
+                  <View style={styles.activeAvatarFallback}>
+                    <AppIcon name="profile" size={18} color={colors.textDark} />
+                  </View>
+                )}
+                <View style={{ flex: 1, marginLeft: 12 }}>
+                  <Text style={styles.activeClientName} numberOfLines={1}>
+                    {solicitud.cliente_nombre}
+                  </Text>
+                  <Text style={styles.activeServiceMeta} numberOfLines={1}>
+                    {solicitud.servicio_nombre} •{' '}
+                    {solicitud.modalidad === 'local' ? 'En salón' : 'A domicilio'}
+                  </Text>
+                </View>
+                <Text style={styles.activePrice}>{formatCOP(solicitud.precio_total_cop)}</Text>
+              </View>
+
+              <View style={styles.activeInfoLine}>
+                <AppIcon name="location" size={14} color={colors.accent} />
+                <Text style={styles.activeAddress} numberOfLines={1}>
+                  {solicitud.direccion_servicio}
                 </Text>
               </View>
-            </View>
 
-            <View className="flex-row items-center bg-alabaster rounded-xl px-3.5 py-2.5 mb-4 gap-2">
-              <Feather name="map-pin" size={15} color={colors.accent} />
-              <Text className="flex-1 text-[12.5px] text-charcoal" numberOfLines={1}>
-                {solicitud.direccion_servicio}
-              </Text>
-              <ScalePressable
-                onPress={() =>
-                  navigation.navigate('ChatScreen', { codigo_reserva: solicitud.codigo_reserva })
-                }
-                className="w-8 h-8 rounded-full bg-surface border border-hairline items-center justify-center"
-              >
-                <Feather name="message-square" size={15} color={colors.textDark} />
-              </ScalePressable>
-            </View>
+              <View style={styles.activeActions}>
+                <ScalePressable
+                  onPress={() =>
+                    navigation.navigate('BookingTracking', {
+                      codigo_reserva: solicitud.codigo_reserva,
+                    })
+                  }
+                  style={styles.secondaryBtn}
+                >
+                  <AppIcon name="navigate" size={15} color={colors.textDark} />
+                  <Text style={styles.secondaryBtnText}>
+                    {solicitud.modalidad === 'local' ? 'Ver detalle' : 'Mapa y ruta'}
+                  </Text>
+                </ScalePressable>
 
-            <View className="flex-row gap-2.5">
-              <ScalePressable
-                onPress={() =>
-                  navigation.navigate('BookingTracking', {
-                    codigo_reserva: solicitud.codigo_reserva,
-                  })
-                }
-                style={{ flex: 1 }}
-                className="flex-row items-center justify-center gap-1.5 py-3 rounded-xl bg-surface border border-hairline"
-              >
-                <Feather name="map" size={14} color={colors.textDark} />
-                <Text className="text-[13px] font-semibold text-charcoal">Ver ruta</Text>
-              </ScalePressable>
-
-              <ScalePressable
-                disabled={procesandoCodigo === solicitud.codigo_reserva}
-                onPress={() => handleIniciarServicio(solicitud)}
-                style={{ flex: 1 }}
-                className="items-center justify-center py-3 rounded-xl bg-charcoal"
-              >
-                {procesandoCodigo === solicitud.codigo_reserva ? (
-                  <ActivityIndicator color="#FFFFFF" size="small" />
+                {solicitud.estado === ESTADOS_SOLICITUD_OFICIALES.ACEPTADA_POR_PRO ||
+                solicitud.estado === ESTADOS_SOLICITUD_OFICIALES.PENDIENTE_CONFIRMACION_CLIENTE ? (
+                  <ScalePressable
+                    onPress={() =>
+                      navigation.navigate('BookingTracking', {
+                        codigo_reserva: solicitud.codigo_reserva,
+                      })
+                    }
+                    style={styles.primaryBtn}
+                  >
+                    <AppIcon name="clock" size={15} color="#FFFFFF" />
+                    <Text style={styles.primaryBtnText}>Esperando cliente</Text>
+                  </ScalePressable>
+                ) : solicitud.modalidad === 'domicilio' &&
+                  solicitud.estado === ESTADOS_SOLICITUD_OFICIALES.CONFIRMADA_POR_CLIENTE ? (
+                  <ScalePressable
+                    disabled={procesandoCodigo === solicitud.codigo_reserva}
+                    onPress={() => handleIniciarRuta(solicitud)}
+                    style={styles.primaryBtn}
+                  >
+                    {procesandoCodigo === solicitud.codigo_reserva ? (
+                      <ActivityIndicator color="#FFFFFF" size="small" />
+                    ) : (
+                      <>
+                        <AppIcon name="navigate" size={15} color="#FFFFFF" />
+                        <Text style={styles.primaryBtnText}>Iniciar ruta</Text>
+                      </>
+                    )}
+                  </ScalePressable>
+                ) : solicitud.modalidad === 'domicilio' &&
+                  solicitud.estado === ESTADOS_SOLICITUD_OFICIALES.EN_CAMINO &&
+                  !solicitud.llegada_confirmada ? (
+                  <ScalePressable
+                    onPress={() =>
+                      navigation.navigate('BookingTracking', {
+                        codigo_reserva: solicitud.codigo_reserva,
+                      })
+                    }
+                    style={styles.primaryBtn}
+                  >
+                    <AppIcon name="location" size={15} color="#FFFFFF" />
+                    <Text style={styles.primaryBtnText}>Ver ruta en vivo</Text>
+                  </ScalePressable>
                 ) : (
-                  <Text className="text-[13px] font-semibold text-white">Iniciar servicio</Text>
+                  <ScalePressable
+                    disabled={procesandoCodigo === solicitud.codigo_reserva}
+                    onPress={() => handleIniciarServicio(solicitud)}
+                    style={styles.primaryBtn}
+                  >
+                    {procesandoCodigo === solicitud.codigo_reserva ? (
+                      <ActivityIndicator color="#FFFFFF" size="small" />
+                    ) : (
+                      <>
+                        <AppIcon name="timer" size={15} color="#FFFFFF" />
+                        <Text style={styles.primaryBtnText}>Iniciar servicio</Text>
+                      </>
+                    )}
+                  </ScalePressable>
                 )}
-              </ScalePressable>
+              </View>
             </View>
           </FadeInView>
         ) : solicitud?.estado === ESTADOS_SOLICITUD_OFICIALES.EN_SERVICIO ? (
@@ -405,106 +485,129 @@ export default function ProDashboardScreen({ navigation }) {
                 codigo_reserva: solicitud.codigo_reserva,
               })
             }
-            className="bg-charcoal rounded-2xl p-5"
+            style={styles.inProgressBanner}
           >
-            <View className="flex-row items-center gap-2 mb-1.5">
-              <View className="w-2 h-2 rounded-full bg-bronze" />
-              <Text className="text-[11px] font-bold uppercase tracking-wider text-bronze">
-                En progreso
+            <View style={{ flex: 1 }}>
+              <View style={styles.inProgressTop}>
+                <View style={styles.inProgressDot} />
+                <Text style={styles.inProgressEyebrow}>EN PROGRESO</Text>
+              </View>
+              <Text style={styles.inProgressTitle} numberOfLines={1}>
+                {solicitud.cliente_nombre} • {solicitud.servicio_nombre}
               </Text>
             </View>
-            <Text className="text-[16px] font-bold text-white">{solicitud.cliente_nombre}</Text>
-            <Text className="text-[13px] text-white/75 mt-0.5">{solicitud.servicio_nombre}</Text>
-            <View className="self-start bg-surface px-4 py-2 rounded-full mt-4">
-              <Text className="text-[12.5px] font-bold text-charcoal">Abrir cronómetro</Text>
+            <View style={styles.inProgressCta}>
+              <AppIcon name="timer" size={14} color={colors.textDark} />
+              <Text style={styles.inProgressCtaText}>Cronómetro</Text>
             </View>
           </ScalePressable>
-        ) : (
-          <>
-            <View className="flex-row items-center justify-between mb-3">
-              <Text className="text-[17px] font-bold text-charcoal tracking-tight">
-                Solicitudes cercanas
-              </Text>
-              <View className="bg-surface border border-hairline px-2.5 py-0.5 rounded-full">
-                <Text className="text-[11.5px] font-bold text-stone">
-                  {solicitudesPendientes.length}
-                </Text>
-              </View>
+        ) : null}
+
+        {/* 6. Sección "Solicitudes para ti" */}
+        <View style={styles.sectionHeader}>
+          <View style={styles.sectionTitleRow}>
+            <Text style={styles.sectionTitle}>Solicitudes para ti</Text>
+            <View style={styles.countPill}>
+              <Text style={styles.countPillText}>{solicitudesPendientes.length}</Text>
             </View>
+          </View>
+        </View>
 
-            {avisoToma ? (
-              <View className="bg-danger-soft border border-danger/20 rounded-2xl p-3.5 mb-3">
-                <Text className="text-[12.5px] font-semibold text-danger text-center">
-                  {avisoToma}
-                </Text>
-              </View>
-            ) : null}
+        {avisoToma ? (
+          <View style={styles.avisoBox}>
+            <Text style={styles.avisoText}>{avisoToma}</Text>
+          </View>
+        ) : null}
 
-            {solicitudesPendientes.length === 0 ? (
-              <EmptyStateCard
-                icon="inbox"
-                title="No tienes solicitudes nuevas"
-                subtitle="Cuando un cliente reserve uno de tus servicios, aparecerá aquí al instante."
+        {solicitudesPendientes.length === 0 ? (
+          <View style={styles.emptyCard}>
+            <View style={styles.emptyIconCircle}>
+              <AppIcon name="inbox" size={22} color={colors.accent} />
+            </View>
+            <Text style={styles.emptyTitle}>Todo al día por ahora</Text>
+            <Text style={styles.emptySubtitle}>
+              Cuando un cliente te elija para reservar un servicio, su solicitud aparecerá aquí al
+              instante.
+            </Text>
+          </View>
+        ) : (
+          <View style={{ marginBottom: 14 }}>
+            {solicitudesPendientes.map((item, idx) => (
+              <ProRequestCard
+                key={item.codigo_reserva || item.id}
+                item={item}
+                ocupada={procesandoCodigo === item.codigo_reserva}
+                delay={idx * 45}
+                onAccept={(target) => handleDecisionSolicitud('aceptar', target)}
+                onReject={(target) => handleDecisionSolicitud('rechazar', target)}
               />
-            ) : (
-              solicitudesPendientes.map((item, idx) => {
-                const ocupada = procesandoCodigo === item.codigo_reserva;
-                return (
-                  <FadeInView key={item.codigo_reserva || item.id} delay={idx * 55}>
-                    <View className="bg-surface border border-hairline rounded-2xl p-4 mb-3">
-                      <View className="flex-row items-center">
-                        {item.cliente_foto ? (
-                          <Image
-                            source={{ uri: item.cliente_foto }}
-                            className="w-12 h-12 rounded-full"
-                          />
-                        ) : (
-                          <View className="w-12 h-12 rounded-full bg-alabaster border border-hairline items-center justify-center">
-                            <Feather name="user" size={19} color={colors.textDark} />
-                          </View>
-                        )}
-                        <View className="flex-1 ml-3">
-                          <Text className="text-[15.5px] font-bold text-charcoal">
-                            {item.cliente_nombre}
-                          </Text>
-                          <Text className="text-[12.5px] text-stone mt-0.5">
-                            {item.servicio_nombre} •{' '}
-                            {item.modalidad === 'local' ? 'En salón' : 'A domicilio'}
-                          </Text>
-                          <Text className="text-[13px] font-bold text-sage mt-1">
-                            {item.hora_programada || 'Hoy'} • {formatCOP(item.precio_total_cop)}
-                          </Text>
-                        </View>
-                      </View>
+            ))}
+          </View>
+        )}
 
-                      <View className="flex-row gap-2.5 mt-4">
-                        <ScalePressable
-                          disabled={ocupada}
-                          onPress={() => handleDecisionSolicitud('rechazar', item)}
-                          style={{ flex: 1 }}
-                          className="py-2.5 rounded-xl bg-surface border border-hairline items-center"
-                        >
-                          <Text className="text-[13px] font-semibold text-stone">Rechazar</Text>
-                        </ScalePressable>
-                        <ScalePressable
-                          disabled={ocupada}
-                          onPress={() => handleDecisionSolicitud('aceptar', item)}
-                          style={{ flex: 1 }}
-                          className="py-2.5 rounded-xl bg-charcoal items-center"
-                        >
-                          {ocupada ? (
-                            <ActivityIndicator size="small" color="#FFFFFF" />
-                          ) : (
-                            <Text className="text-[13px] font-semibold text-white">Aceptar</Text>
-                          )}
-                        </ScalePressable>
-                      </View>
+        {/* 7. Actividad Reciente Unificada (sin recargar con múltiples tarjetas) */}
+        <View style={styles.sectionHeader}>
+          <Text style={styles.sectionTitle}>Actividad reciente</Text>
+          <ScalePressable onPress={() => navigation.navigate('Agenda')} style={styles.linkRow}>
+            <Text style={styles.linkText}>Ver agenda</Text>
+            <AppIcon name="chevronRight" size={14} color={colors.accent} />
+          </ScalePressable>
+        </View>
+
+        {metricas.actividadReciente.length === 0 ? (
+          <View style={styles.emptyCompact}>
+            <AppIcon name="activity" size={18} color={colors.textMuted} />
+            <Text style={styles.emptyCompactText}>
+              Tu historial de servicios aparecerá aquí conforme atiendas citas.
+            </Text>
+          </View>
+        ) : (
+          <View style={styles.activityListCard}>
+            {metricas.actividadReciente.map((act, index) => {
+              const badge = obtenerBadgeEstadoActividad(act);
+              const esPagada =
+                act.estado === ESTADOS_SOLICITUD_OFICIALES.FINALIZADA &&
+                Boolean(act.pago_completado || act.efectivo_confirmado);
+              const montoMostrar =
+                esPagada && Number(act.ganancia_neta_profesional_cop) > 0
+                  ? Number(act.ganancia_neta_profesional_cop)
+                  : Number(act.precio_servicio_cop || act.precio_total_cop) || 0;
+              const isLast = index === metricas.actividadReciente.length - 1;
+
+              return (
+                <View
+                  key={act.codigo_reserva || act.id}
+                  style={[styles.activityRow, !isLast && styles.activityRowDivider]}
+                >
+                  <View style={styles.activityLeft}>
+                    <Text style={styles.activityService} numberOfLines={1}>
+                      {act.servicio_nombre || 'Servicio'}
+                    </Text>
+                    <Text style={styles.activityMeta} numberOfLines={1}>
+                      {act.cliente_nombre || 'Cliente'} • {act.fecha_programada || ''}{' '}
+                      {act.hora_programada || ''}
+                    </Text>
+                  </View>
+
+                  <View style={styles.activityRight}>
+                    <Text
+                      style={[
+                        styles.activityAmount,
+                        { color: esPagada ? colors.accent : colors.textDark },
+                      ]}
+                    >
+                      {esPagada ? `+${formatCOP(montoMostrar)}` : formatCOP(montoMostrar)}
+                    </Text>
+                    <View style={[styles.activityBadge, { backgroundColor: badge.bg }]}>
+                      <Text style={[styles.activityBadgeText, { color: badge.fg }]}>
+                        {badge.label}
+                      </Text>
                     </View>
-                  </FadeInView>
-                );
-              })
-            )}
-          </>
+                  </View>
+                </View>
+              );
+            })}
+          </View>
         )}
       </ScrollView>
 
@@ -517,7 +620,7 @@ export default function ProDashboardScreen({ navigation }) {
         onPrimaryPress={() => {
           const goRecharge = modalAlert.showRechargeAction;
           setModalAlert((p) => ({ ...p, visible: false }));
-          if (goRecharge) navigation.navigate('WalletRecharge');
+          if (goRecharge) navigation.navigate('Billetera');
         }}
         secondaryText={modalAlert.showRechargeAction ? 'Cerrar' : null}
         onClose={() => setModalAlert((p) => ({ ...p, visible: false }))}
@@ -527,3 +630,356 @@ export default function ProDashboardScreen({ navigation }) {
     </SafeAreaView>
   );
 }
+
+const styles = StyleSheet.create({
+  safeArea: {
+    flex: 1,
+    backgroundColor: colors.background,
+  },
+
+  // Active Service Card
+  activeCard: {
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 20,
+    padding: 16,
+    marginBottom: 22,
+  },
+  activeHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 12,
+  },
+  activeBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: colors.accentSoft,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  activeDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: colors.accent,
+  },
+  activeBadgeText: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: colors.accent,
+    letterSpacing: 0.4,
+  },
+  chatIconBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: colors.background,
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  activeClientRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  activeAvatar: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: colors.surfaceMuted,
+  },
+  activeAvatarFallback: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: colors.backgroundSoft,
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  activeClientName: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: colors.textDark,
+  },
+  activeServiceMeta: {
+    fontSize: 12.5,
+    color: colors.textGray,
+    marginTop: 2,
+  },
+  activePrice: {
+    fontSize: 14.5,
+    fontWeight: '700',
+    color: colors.accent,
+    fontVariant: ['tabular-nums'],
+  },
+  activeInfoLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: colors.background,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    marginBottom: 14,
+  },
+  activeAddress: {
+    flex: 1,
+    fontSize: 12.5,
+    color: colors.textDark,
+  },
+  activeActions: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  secondaryBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 11,
+    borderRadius: 12,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  secondaryBtnText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: colors.textDark,
+  },
+  primaryBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 11,
+    borderRadius: 12,
+    backgroundColor: colors.primary,
+  },
+  primaryBtnText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#FFFFFF',
+  },
+
+  // Service in Progress Banner
+  inProgressBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.primary,
+    borderRadius: 18,
+    padding: 15,
+    marginBottom: 22,
+    gap: 12,
+  },
+  inProgressTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginBottom: 3,
+  },
+  inProgressDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+    backgroundColor: colors.bronze,
+  },
+  inProgressEyebrow: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: colors.bronze,
+    letterSpacing: 0.6,
+  },
+  inProgressTitle: {
+    fontSize: 14.5,
+    fontWeight: '700',
+    color: '#FFFFFF',
+  },
+  inProgressCta: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: colors.surface,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 999,
+  },
+  inProgressCtaText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.textDark,
+  },
+
+  // Sections
+  sectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 11,
+  },
+  sectionTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  sectionTitle: {
+    fontSize: 16.5,
+    fontWeight: '700',
+    color: colors.textDark,
+    letterSpacing: -0.3,
+  },
+  countPill: {
+    minWidth: 24,
+    height: 22,
+    borderRadius: 11,
+    paddingHorizontal: 7,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  countPillText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: colors.textGray,
+    fontVariant: ['tabular-nums'],
+  },
+  linkRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+  },
+  linkText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    color: colors.accent,
+  },
+
+  // Alerts & Empty States
+  avisoBox: {
+    backgroundColor: colors.dangerSoft,
+    borderWidth: 1,
+    borderColor: 'rgba(184, 59, 59, 0.2)',
+    borderRadius: 14,
+    padding: 12,
+    marginBottom: 12,
+  },
+  avisoText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    color: colors.danger,
+    textAlign: 'center',
+  },
+  emptyCard: {
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 20,
+    paddingVertical: 24,
+    paddingHorizontal: 20,
+    alignItems: 'center',
+    marginBottom: 22,
+  },
+  emptyIconCircle: {
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    backgroundColor: colors.accentSoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 10,
+  },
+  emptyTitle: {
+    fontSize: 14.5,
+    fontWeight: '700',
+    color: colors.textDark,
+    marginBottom: 4,
+  },
+  emptySubtitle: {
+    fontSize: 12.5,
+    color: colors.textGray,
+    textAlign: 'center',
+    lineHeight: 18,
+    maxWidth: 280,
+  },
+  emptyCompact: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 14,
+  },
+  emptyCompactText: {
+    flex: 1,
+    fontSize: 12.5,
+    color: colors.textGray,
+    lineHeight: 17,
+  },
+
+  // Unified Activity List
+  activityListCard: {
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 20,
+    paddingHorizontal: 15,
+    paddingVertical: 4,
+  },
+  activityRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 12,
+    gap: 10,
+  },
+  activityRowDivider: {
+    borderBottomWidth: 1,
+    borderBottomColor: colors.borderLight,
+  },
+  activityLeft: {
+    flex: 1,
+  },
+  activityService: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    color: colors.textDark,
+  },
+  activityMeta: {
+    fontSize: 11.5,
+    color: colors.textGray,
+    marginTop: 2,
+  },
+  activityRight: {
+    alignItems: 'flex-end',
+  },
+  activityAmount: {
+    fontSize: 13,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  activityBadge: {
+    marginTop: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  activityBadgeText: {
+    fontSize: 10,
+    fontWeight: '700',
+  },
+});

@@ -106,6 +106,28 @@ export class SupabaseRepository {
     return await parseResponseSafely(res, `Error guardando en ${table}`);
   }
 
+  static async insertIgnore(table, payload, conflictColumn = null) {
+    const suffix = conflictColumn ? `?on_conflict=${conflictColumn}` : '';
+    const headers = getSupabaseHeaders({
+      Prefer: 'resolution=ignore-duplicates,return=representation',
+    });
+    const res = await fetchWithTimeout(`${SUPABASE_URL}/rest/v1/${table}${suffix}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    return await parseResponseSafely(res, `Error inicializando en ${table}`);
+  }
+
+  static async rpc(fnName, params = {}) {
+    const res = await fetchWithTimeout(`${SUPABASE_URL}/rest/v1/rpc/${fnName}`, {
+      method: 'POST',
+      headers: getSupabaseHeaders(),
+      body: JSON.stringify(params || {}),
+    });
+    return await parseResponseSafely(res, `Error ejecutando RPC ${fnName}`);
+  }
+
   static async patch(table, filterQuery, payload) {
     const res = await fetchWithTimeout(`${SUPABASE_URL}/rest/v1/${table}?${filterQuery}`, {
       method: 'PATCH',

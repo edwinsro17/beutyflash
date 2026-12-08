@@ -12,28 +12,17 @@ import { colors, formatCOP, sessionStore, sanitizarUrlImagenRemota } from '../th
 import { SupabaseRepository } from '../repositories/SupabaseRepository';
 import { useResponsiveLayout } from '../hooks/useResponsiveLayout';
 import AppHeader from '../components/ui/AppHeader';
+import EmptyStateCard from '../components/ui/EmptyStateCard';
 import CustomButton from '../components/CustomButton';
 import BottomMenu from '../components/BottomMenu';
-import { FadeInView } from '../components/ui/AnimatedPrimitives';
-
-const FALLBACK_HERO_IMG = 'https://images.unsplash.com/photo-1585747860715-2ba37e788b70?w=500';
+import { FadeInView, ScalePressable } from '../components/ui/AnimatedPrimitives';
 
 export default function ServiceDetailScreen({ navigation, route }) {
   const layout = useResponsiveLayout();
-  const srv = route?.params?.servicio || sessionStore.catalogoServicios[0] || {
-    id: 'srv-demo',
-    title: 'Corte & Estilo',
-    duration: '30 min',
-    desc: 'Servicio profesional con productos de alta calidad y atención personalizada.',
-    priceCop: 25000,
-    proName: 'Especialista BeautyFlash',
-    categoryLabel: 'Estilismo y cuidado',
-    image: FALLBACK_HERO_IMG,
-  };
+  const srv = route?.params?.servicio || null;
+  const profesionalParam = route?.params?.profesional || null;
 
-  const [resenas, setResenas] = useState(sessionStore.resenasServicios || []);
-  const [activeSlide, setActiveSlide] = useState(0);
-  const scrollX = useRef(new Animated.Value(0)).current;
+  const [resenas, setResenas] = useState([]);
 
   const imagenesGaleria = useMemo(() => {
     const rawList = [];
@@ -45,9 +34,11 @@ export default function ServiceDetailScreen({ navigation, route }) {
     }
     const mainImg = sanitizarUrlImagenRemota(srv?.image, null);
     if (mainImg && !rawList.includes(mainImg)) rawList.unshift(mainImg);
-    const unique = Array.from(new Set(rawList)).slice(0, 3);
-    return unique.length > 0 ? unique : [FALLBACK_HERO_IMG];
+    return Array.from(new Set(rawList)).slice(0, 3);
   }, [srv?.galeria_resultados, srv?.image]);
+
+  const [activeSlide, setActiveSlide] = useState(0);
+  const scrollX = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
     if (srv?.profesional_id) {
@@ -56,7 +47,7 @@ export default function ServiceDetailScreen({ navigation, route }) {
         `profesional_id=eq.${encodeURIComponent(srv.profesional_id)}&order=created_at.desc&limit=10`
       )
         .then((rows) => {
-          if (Array.isArray(rows) && rows.length > 0) setResenas(rows);
+          setResenas(Array.isArray(rows) ? rows : []);
         })
         .catch(() => {});
     }
@@ -83,8 +74,18 @@ export default function ServiceDetailScreen({ navigation, route }) {
         ]}
         showsVerticalScrollIndicator={false}
       >
+        {!srv ? (
+          <EmptyStateCard
+            icon="scissors"
+            title="Servicio no seleccionado"
+            subtitle="Selecciona un profesional o servicio desde el inicio para ver su detalle."
+            actionLabel="Ir al inicio"
+            onAction={() => navigation.navigate('Home')}
+          />
+        ) : (
         <FadeInView>
           {/* Galería horizontal swipeable con escala/parallax e indicadores animados */}
+          {imagenesGaleria.length > 0 ? (
           <View style={{ width: slideWidth, marginBottom: imagenesGaleria.length > 1 ? 14 : 20 }}>
             <Animated.ScrollView
               horizontal
@@ -209,22 +210,47 @@ export default function ServiceDetailScreen({ navigation, route }) {
               </>
             ) : null}
           </View>
+          ) : null}
 
           <View className="flex-row items-start justify-between gap-3 mb-2">
             <View className="flex-1">
               <Text className="text-[22px] font-bold text-charcoal tracking-tight">
                 {srv.title}
               </Text>
-              <Text className="text-[13px] text-stone mt-1">
-                {srv.proName || 'Especialista verificado'} • {srv.duration || '45 min'}
-              </Text>
+              <ScalePressable
+                disabled={!srv.profesional_id}
+                onPress={() =>
+                  srv.profesional_id &&
+                  navigation.navigate('ProfessionalProfile', {
+                    profesionalId: srv.profesional_id,
+                    profesional: profesionalParam,
+                  })
+                }
+                className="flex-row items-center gap-1.5 mt-1"
+              >
+                <Text className="text-[13.5px] font-semibold text-sage">
+                  {srv.proName || 'Ver perfil del profesional'}
+                </Text>
+                {srv.duration ? (
+                  <Text className="text-[13px] text-stone">• {srv.duration}</Text>
+                ) : null}
+                {srv.profesional_id ? (
+                  <Feather name="chevron-right" size={14} color={colors.accent} />
+                ) : null}
+              </ScalePressable>
             </View>
-            <View className="bg-bronze-soft border border-bronze/25 px-3 py-1.5 rounded-full flex-row items-center gap-1">
-              <Feather name="star" size={12} color={colors.bronze} />
-              <Text className="text-[12px] font-bold text-charcoal">
-                {srv.proRating || '5.0'}
-              </Text>
-            </View>
+            {srv.proRating || resenas.length > 0 ? (
+              <View className="bg-bronze-soft border border-bronze/25 px-3 py-1.5 rounded-full flex-row items-center gap-1">
+                <Feather name="star" size={12} color={colors.bronze} />
+                <Text className="text-[12px] font-bold text-charcoal">
+                  {srv.proRating ||
+                    (
+                      resenas.reduce((a, r) => a + (Number(r.calificacion) || 0), 0) /
+                      resenas.length
+                    ).toFixed(1)}
+                </Text>
+              </View>
+            ) : null}
           </View>
 
           <View className="flex-row items-center justify-between bg-surface border border-hairline rounded-2xl p-4 my-4">
@@ -281,10 +307,16 @@ export default function ServiceDetailScreen({ navigation, route }) {
           ) : null}
 
           <CustomButton
-            title="Reservar ahora"
-            onPress={() => navigation.navigate('BookService', { servicio: srv })}
+            title="Reservar con este profesional"
+            onPress={() =>
+              navigation.navigate('BookService', {
+                servicio: srv,
+                profesional: profesionalParam,
+              })
+            }
           />
         </FadeInView>
+        )}
       </ScrollView>
 
       <BottomMenu activeTab="Servicios" navigation={navigation} />

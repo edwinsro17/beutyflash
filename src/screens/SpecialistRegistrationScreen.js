@@ -86,9 +86,31 @@ export default function SpecialistRegistrationScreen({ navigation }) {
     }
   };
 
-  const avanzarDesdePaso1 = handleSubmit(() => {
+  const avanzarDesdePaso1 = handleSubmit((v) => {
     setErrorMsg('');
-    setPaso(2);
+    const rawTel = v.telefono.trim();
+    const tel = rawTel.startsWith('+')
+      ? rawTel
+      : `+57${rawTel.replace(/\s+/g, '')}`;
+    const cleanMod = v.modalidad;
+    const cleanEst = String(v.nombreEstablecimiento || '').trim();
+    const cleanAper = String(v.horaApertura || '08:00 a.m.').trim();
+    const cleanCierre = String(v.horaCierre || '07:00 p.m.').trim();
+
+    navigation.navigate('IdentityVerification', {
+      rol: 'profesional',
+      registrationDraft: {
+        nombre_completo: v.nombre.trim(),
+        correo: v.correo.trim().toLowerCase(),
+        telefono: tel,
+        password: v.password.trim(),
+        foto_perfil_url: fotoUrl,
+        modalidad: cleanMod,
+        nombre_establecimiento: cleanMod === 'domicilio' ? '' : cleanEst,
+        horario_atencion:
+          cleanMod === 'domicilio' ? null : { apertura: cleanAper, cierre: cleanCierre },
+      },
+    });
   });
 
   const handleRegistrarProfesional = async () => {

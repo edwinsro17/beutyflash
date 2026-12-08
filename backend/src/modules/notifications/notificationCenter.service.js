@@ -163,12 +163,29 @@ async function dispatchTargetedNotification({
 
   const effectiveDedup =
     dedupKey ||
-    `${recipientUserId}:${type}:${entityId || 'none'}:${Math.floor(Date.now() / 4000)}`;
+    (entityId
+      ? `${recipientUserId}:${type}:${entityId}`
+      : `${recipientUserId}:${type}:${title}:${Math.floor(Date.now() / 15000)}`);
 
   if (dedupKeysSeen.has(effectiveDedup)) {
     const existing = notificationsStore.find((n) => n.dedup_key === effectiveDedup);
     return { exito: true, idempotente: true, notification: existing };
   }
+
+  // Verificar también en Supabase si ya existe una notificación con el mismo dedup_key para este destinatario
+  try {
+    const existingDb = await supabaseRest('notificaciones', {
+      method: 'GET',
+      query: `usuario_id=eq.${encodeURIComponent(recipientUserId)}&dedup_key=eq.${encodeURIComponent(
+        effectiveDedup
+      )}&select=id,titulo,mensaje,tipo,leida,eliminada&limit=1`,
+    });
+    if (Array.isArray(existingDb) && existingDb[0]) {
+      dedupKeysSeen.add(effectiveDedup);
+      return { exito: true, idempotente: true, notification: existingDb[0] };
+    }
+  } catch (_e) {}
+
   dedupKeysSeen.add(effectiveDedup);
 
   const resolvedScreen = resolveNotificationTargetScreen(type, targetScreen);
@@ -262,28 +279,38 @@ async function dispatchTargetedNotification({
 /**
  *Consultar notificaciones exclusivamente del usuario autenticado
  */
-async function listNotificationsForUser({ userId, unreadOnly = false }) {
-  if (!userId) return { exito: true, notifications: [] };
+async function listNotificationsForUser({ userId, roleTarget = null, unreadOnly = false }) {
+  if (!userId) return { exito: true, unread_count: 0, notifications: [] };
 
   let items = notificationsStore.filter(
-    (n) => String(n.recipient_user_id) === String(userId)
+    (n) =>
+      String(n.recipient_user_id) === String(userId) &&
+      !n.eliminada &&
+      !n.is_deleted &&
+      (!roleTarget || n.rol_destino === roleTarget || n.rol_destino === 'todos')
   );
 
   try {
-    const rows = await supabaseRest('notifications', {
+    const roleFilter = roleTarget ? `&rol_destino=in.(${encodeURIComponent(roleTarget)},todos)` : '';
+    const rows = await supabaseRest('notificaciones', {
       method: 'GET',
-      query: `recipient_user_id=eq.${encodeURIComponent(userId)}&order=created_at.desc&limit=40`,
+      query: `usuario_id=eq.${encodeURIComponent(
+        userId
+      )}${roleFilter}&eliminada=eq.false&order=created_at.desc&limit=60`,
     });
     if (Array.isArray(rows) && rows.length > 0) {
       const existingIds = new Set(items.map((i) => i.dedup_key || String(i.id)));
       rows.forEach((r) => {
+        if (r.eliminada) return;
         const key = r.dedup_key || String(r.id);
         if (!existingIds.has(key)) {
           items.push({
             ...r,
-            titulo: r.title,
-            mensaje: r.body,
-            leida: Boolean(r.is_read),
+            recipient_user_id: r.usuario_id,
+            title: r.titulo,
+            body: r.mensaje,
+            is_read: Boolean(r.leida),
+            leida: Boolean(r.leida),
           });
         }
       });
@@ -301,31 +328,135 @@ async function listNotificationsForUser({ userId, unreadOnly = false }) {
   };
 }
 
-async function markNotificationAsRead({ userId, notificationId, markAll = false }) {
+async function markNotificationAsRead({ userId, notificationId = null, roleTarget = null, markAll = false }) {
+  if (!userId) {
+    const err = new Error('user_id es obligatorio.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const nowIso = new Date().toISOString();
   let updated = 0;
   notificationsStore.forEach((n) => {
-    if (
-      String(n.recipient_user_id) === String(userId) &&
-      (markAll || String(n.id) === String(notificationId))
-    ) {
+    const matchesOwner = String(n.recipient_user_id) === String(userId);
+    const matchesRole = !roleTarget || n.rol_destino === roleTarget || n.rol_destino === 'todos';
+    const matchesTarget =
+      markAll ||
+      String(n.id) === String(notificationId) ||
+      (n.db_id != null && String(n.db_id) === String(notificationId));
+    if (matchesOwner && matchesRole && matchesTarget && !n.eliminada) {
       n.is_read = true;
       n.leida = true;
+      n.leida_at = nowIso;
       updated += 1;
     }
   });
 
   try {
-    const query = markAll
+    const roleFilter =
+      markAll && roleTarget ? `&rol_destino=in.(${encodeURIComponent(roleTarget)},todos)` : '';
+    const queryNotif = markAll
+      ? `usuario_id=eq.${encodeURIComponent(userId)}${roleFilter}&eliminada=eq.false`
+      : `id=eq.${encodeURIComponent(notificationId)}&usuario_id=eq.${encodeURIComponent(userId)}`;
+
+    await supabaseRest('notificaciones', {
+      method: 'PATCH',
+      query: queryNotif,
+      body: { leida: true, leida_at: nowIso },
+    }).catch(() =>
+      supabaseRest('notificaciones', {
+        method: 'PATCH',
+        query: queryNotif.replace('&eliminada=eq.false', ''),
+        body: { leida: true },
+      })
+    );
+
+    const queryLegacy = markAll
       ? `recipient_user_id=eq.${encodeURIComponent(userId)}`
       : `id=eq.${encodeURIComponent(notificationId)}&recipient_user_id=eq.${encodeURIComponent(userId)}`;
     await supabaseRest('notifications', {
       method: 'PATCH',
-      query,
+      query: queryLegacy,
       body: { is_read: true },
-    });
+    }).catch(() => {});
   } catch (_e) {}
 
   return { exito: true, updated };
+}
+
+/**
+ * Eliminación lógica (soft-delete) segura por propietario:
+ * - Un cliente jamás puede eliminar notificaciones de un profesional ni viceversa.
+ * - Conserva el registro en BD para auditoría (`eliminada = true`, `deleted_at = NOW()`).
+ */
+async function deleteNotificationForUser({ userId, notificationId = null, roleTarget = null, deleteAll = false }) {
+  if (!userId) {
+    const err = new Error('user_id es obligatorio para eliminar notificaciones.');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (!deleteAll && !notificationId) {
+    const err = new Error('notificationId es obligatorio para eliminar una notificación.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const nowIso = new Date().toISOString();
+  let deleted = 0;
+
+  notificationsStore.forEach((n) => {
+    const matchesOwner = String(n.recipient_user_id) === String(userId);
+    const matchesRole = !roleTarget || n.rol_destino === roleTarget || n.rol_destino === 'todos';
+    const matchesTarget =
+      deleteAll ||
+      String(n.id) === String(notificationId) ||
+      (n.db_id != null && String(n.db_id) === String(notificationId));
+
+    if (matchesOwner && matchesRole && matchesTarget && !n.eliminada) {
+      n.eliminada = true;
+      n.is_deleted = true;
+      n.deleted_at = nowIso;
+      n.leida = true;
+      n.is_read = true;
+      deleted += 1;
+    }
+  });
+
+  try {
+    if (deleteAll) {
+      await supabaseRest('rpc/eliminar_todas_notificaciones_usuario', {
+        method: 'POST',
+        body: {
+          p_usuario_id: Number(userId),
+          p_rol_destino: roleTarget || null,
+        },
+      }).catch(() =>
+        supabaseRest('notificaciones', {
+          method: 'PATCH',
+          query: `usuario_id=eq.${encodeURIComponent(userId)}${
+            roleTarget ? `&rol_destino=in.(${encodeURIComponent(roleTarget)},todos)` : ''
+          }`,
+          body: { eliminada: true, deleted_at: nowIso, leida: true },
+        })
+      );
+    } else {
+      await supabaseRest('rpc/eliminar_notificacion_usuario', {
+        method: 'POST',
+        body: {
+          p_usuario_id: Number(userId),
+          p_notificacion_id: Number(notificationId),
+        },
+      }).catch(() =>
+        supabaseRest('notificaciones', {
+          method: 'PATCH',
+          query: `id=eq.${encodeURIComponent(notificationId)}&usuario_id=eq.${encodeURIComponent(userId)}`,
+          body: { eliminada: true, deleted_at: nowIso, leida: true },
+        })
+      );
+    }
+  } catch (_e) {}
+
+  return { exito: true, deleted };
 }
 
 module.exports = {
@@ -337,4 +468,5 @@ module.exports = {
   dispatchTargetedNotification,
   listNotificationsForUser,
   markNotificationAsRead,
+  deleteNotificationForUser,
 };

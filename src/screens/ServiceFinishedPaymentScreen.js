@@ -109,6 +109,7 @@ export default function ServiceFinishedPaymentScreen({ navigation, route }) {
   }, [step, solicitud?.efectivo_confirmado, solicitud?.pago_completado]);
 
   const handleConfirmarPago = async () => {
+    if (procesando) return;
     setProcesando(true);
     setErrorMsg('');
     try {

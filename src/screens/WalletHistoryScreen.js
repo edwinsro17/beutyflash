@@ -1,77 +1,118 @@
 /**
  * Archivo: src/screens/WalletHistoryScreen.js
- * Historial de Movimientos Financieros de la Billetera Profesional:
- * - Recargas y pagos acreditados (`recarga` / `RECHARGE`)
- * - Comisiones y reembolsos de citas (`comision_*` / `reembolso_comision`)
+ * Historial de Movimientos Financieros de la Billetera Profesional (Nuevo Modelo Beauty Flash):
+ * - Filtros: Todos | Retiros | Comisiones
+ * - Ganancias netas por servicios pagados, comisiones de plataforma y retiros con estado real.
+ * - Conserva registros históricos en Supabase sin mostrar recargas antiguas como retiros.
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   StyleSheet,
   Text,
   View,
   TouchableOpacity,
   ScrollView,
+  RefreshControl,
   StatusBar,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Feather } from '@expo/vector-icons';
 import {
   colors,
-  sessionStore,
   formatCOP,
-  sincronizarBilleteraDesdeSupabase,
+  obtenerHistorialMovimientosProfesional,
+  filtrarHistorialMovimientos,
   useResponsiveLayout,
 } from '../theme/colors';
+import AppIcon from '../components/ui/AppIcon';
+
+const FILTROS_HISTORIAL = [
+  { id: 'todos', label: 'Todos' },
+  { id: 'retiros', label: 'Retiros' },
+  { id: 'comisiones', label: 'Comisiones' },
+];
+
+function obtenerEstiloEstado(estadoRaw = 'APPROVED') {
+  const st = String(estadoRaw || 'APPROVED').toUpperCase();
+  if (st === 'APROBADO' || st === 'APPROVED' || st === 'PROCESADO' || st === 'COMPLETADO') {
+    return { bg: colors.accentSoft, text: colors.accent, label: 'APROBADO' };
+  }
+  if (st === 'EN_PROCESO') {
+    return { bg: colors.bronzeSoft, text: colors.bronze, label: 'EN PROCESAMIENTO' };
+  }
+  if (st === 'PENDIENTE' || st === 'PENDING') {
+    return { bg: colors.bronzeSoft, text: colors.bronze, label: 'PENDIENTE' };
+  }
+  if (st === 'CANCELADO' || st === 'CANCELLED') {
+    return { bg: colors.surfaceMuted, text: colors.textGray, label: 'CANCELADO' };
+  }
+  if (st === 'FALLIDO' || st === 'RECHAZADO' || st === 'REJECTED' || st === 'DECLINED') {
+    return { bg: colors.dangerSoft, text: colors.danger, label: 'RECHAZADO' };
+  }
+  return { bg: colors.surfaceMuted, text: colors.textGray, label: st };
+}
+
+function obtenerEtiquetaCategoria(cat, tipo = '') {
+  if (cat === 'retiro') {
+    return String(tipo).toLowerCase() === 'reembolso_retiro'
+      ? { label: 'REINTEGRO RETIRO', color: colors.accent }
+      : { label: 'RETIRO', color: colors.danger };
+  }
+  if (cat === 'comision') {
+    return { label: 'COMISIÓN', color: colors.bronze };
+  }
+  return { label: 'GANANCIA', color: colors.accent };
+}
 
 export default function WalletHistoryScreen({ navigation }) {
   const layout = useResponsiveLayout();
   const [filtro, setFiltro] = useState('todos');
-  const [movimientos, setMovimientos] = useState([...(sessionStore.wallet.transacciones || [])]);
+  const [movimientos, setMovimientos] = useState([]);
+  const [refrescando, setRefrescando] = useState(false);
 
-  useEffect(() => {
-    sincronizarBilleteraDesdeSupabase().then(() => {
-      setMovimientos([...(sessionStore.wallet.transacciones || [])]);
-    });
+  const cargarMovimientos = useCallback(async (esRefresh = false) => {
+    if (esRefresh) setRefrescando(true);
+    try {
+      const lista = await obtenerHistorialMovimientosProfesional();
+      setMovimientos(lista);
+    } finally {
+      setRefrescando(false);
+    }
   }, []);
 
-  const filtrados = movimientos.filter((m) => {
-    const tipoStr = String(m.tipo || m.type || '').toLowerCase();
-    if (filtro === 'todos') return true;
-    if (filtro === 'recargas') return tipoStr === 'recarga' || tipoStr === 'recharge';
-    if (filtro === 'comisiones')
-      return (
-        tipoStr.includes('comision') ||
-        tipoStr.includes('commission') ||
-        tipoStr.includes('reembolso')
-      );
-    return true;
-  });
+  useEffect(() => {
+    cargarMovimientos(false);
+    const unsub = navigation?.addListener
+      ? navigation.addListener('focus', () => cargarMovimientos(false))
+      : null;
+    return () => {
+      if (unsub) unsub();
+    };
+  }, [navigation, cargarMovimientos]);
 
-  const obtenerEstiloEstado = (estado = 'APPROVED') => {
-    const st = String(estado).toUpperCase();
-    if (st === 'APPROVED') return { bg: colors.accentSoft, text: colors.accent, label: 'APROBADO' };
-    if (st === 'PENDING') return { bg: colors.bronzeSoft, text: colors.bronze, label: 'PENDIENTE' };
-    return { bg: colors.dangerSoft, text: colors.danger, label: st || 'RECHAZADO' };
-  };
+  const filtrados = filtrarHistorialMovimientos(movimientos, filtro);
+
+  const mensajeVacio =
+    filtro === 'retiros'
+      ? 'Aún no has realizado solicitudes de retiro. Cuando retires tus ganancias, verás su estado y referencia aquí.'
+      : filtro === 'comisiones'
+      ? 'Aquí verás el detalle de las comisiones aplicadas por Beauty Flash en cada servicio pagado.'
+      : 'Aquí aparecerán tus ganancias por servicios pagados, comisiones y retiros solicitados.';
 
   return (
     <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
       <StatusBar barStyle="dark-content" backgroundColor={colors.background} />
+
       <View style={styles.header}>
         <TouchableOpacity style={styles.backBtn} onPress={() => navigation.goBack()}>
-          <Feather name="arrow-left" size={20} color={colors.textDark} />
+          <AppIcon name="arrow-back-outline" size={20} color={colors.textDark} />
         </TouchableOpacity>
         <Text style={styles.headerTitle}>Historial de Movimientos</Text>
         <View style={{ width: 40 }} />
       </View>
 
       <View style={styles.filtersRow}>
-        {[
-          { id: 'todos', label: 'Todos' },
-          { id: 'recargas', label: 'Recargas' },
-          { id: 'comisiones', label: 'Comisiones' },
-        ].map((f) => {
+        {FILTROS_HISTORIAL.map((f) => {
           const active = filtro === f.id;
           return (
             <TouchableOpacity
@@ -90,43 +131,67 @@ export default function WalletHistoryScreen({ navigation }) {
       <ScrollView
         contentContainerStyle={[styles.scroll, layout.contentContainerStyle]}
         showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={refrescando}
+            onRefresh={() => cargarMovimientos(true)}
+            tintColor={colors.accent}
+            colors={[colors.accent]}
+          />
+        }
       >
         {filtrados.length === 0 ? (
           <View style={styles.emptyCard}>
-            <Feather name="inbox" size={28} color={colors.textGray} />
+            <AppIcon name="wallet" size={28} color={colors.textMuted} />
             <Text style={styles.emptyTitle}>Sin movimientos en esta categoría</Text>
-            <Text style={styles.emptySub}>
-              Aquí se conservan todas tus recargas aprobadas, pagos netos recibidos, comisiones y reembolsos de citas.
-            </Text>
+            <Text style={styles.emptySub}>{mensajeVacio}</Text>
           </View>
         ) : (
           filtrados.map((tx, idx) => {
-            const positivo = tx.signo > 0;
-            const stStyle = obtenerEstiloEstado(tx.estado || tx.status, tx.tipo || tx.type);
+            const positivo = Number(tx.signo) > 0;
+            const stStyle = obtenerEstiloEstado(tx.estado || tx.status);
+            const catMeta = obtenerEtiquetaCategoria(tx.categoria_movimiento, tx.tipo);
             return (
               <TouchableOpacity
-                key={tx.id || tx.referencia || idx}
+                key={`${tx.categoria_movimiento}-${tx.referencia || tx.id || idx}`}
                 style={styles.txCard}
                 onPress={() => navigation.navigate('WalletTxDetail', { transaction: tx })}
               >
                 <View style={styles.txTopRow}>
-                  <View style={[styles.statusBadge, { backgroundColor: stStyle.bg }]}>
-                    <Text style={[styles.statusBadgeText, { color: stStyle.text }]}>
-                      {stStyle.label}
+                  <View style={styles.badgesGroup}>
+                    <View style={[styles.statusBadge, { backgroundColor: stStyle.bg }]}>
+                      <Text style={[styles.statusBadgeText, { color: stStyle.text }]}>
+                        {stStyle.label}
+                      </Text>
+                    </View>
+                    <Text style={[styles.catLabel, { color: catMeta.color }]}>
+                      {catMeta.label}
                     </Text>
                   </View>
-                  <Text style={styles.refText}>Ref: {tx.referencia || tx.id}</Text>
+                  <Text style={styles.refText} numberOfLines={1}>
+                    Ref: {tx.referencia || tx.id}
+                  </Text>
                 </View>
 
                 <View style={styles.txMainRow}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.txTitle}>{tx.descripcion}</Text>
-                    <Text style={styles.txDate}>
-                      {tx.creado_en} • Saldo posterior: {formatCOP(tx.saldo_posterior_cop)}
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={styles.txTitle} numberOfLines={2}>
+                      {tx.descripcion}
                     </Text>
-                    {tx.referencia_original ? (
-                      <Text style={styles.txLinkRef}>
-                        Recarga original asociada: {tx.referencia_original}
+                    {tx.destino_detalle && tx.categoria_movimiento === 'retiro' ? (
+                      <Text style={styles.txSubMeta} numberOfLines={1}>
+                        Destino: {tx.destino_detalle}
+                      </Text>
+                    ) : null}
+                    <Text style={styles.txDate}>
+                      {tx.creado_en}
+                      {tx.saldo_posterior_cop !== null && tx.saldo_posterior_cop !== undefined
+                        ? ` • Saldo posterior: ${formatCOP(tx.saldo_posterior_cop)}`
+                        : ''}
+                    </Text>
+                    {tx.motivo_fallo ? (
+                      <Text style={styles.txErrorNote} numberOfLines={2}>
+                        Motivo: {tx.motivo_fallo}
                       </Text>
                     ) : null}
                   </View>
@@ -163,27 +228,29 @@ const styles = StyleSheet.create({
     height: 40,
     borderRadius: 20,
     backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  headerTitle: { fontSize: 16, fontWeight: '800', color: colors.textDark, flexShrink: 1 },
+  headerTitle: { fontSize: 16.5, fontWeight: '800', color: colors.textDark, flexShrink: 1 },
   filtersRow: {
     flexDirection: 'row',
     paddingHorizontal: 18,
-    gap: 6,
-    marginBottom: 12,
+    gap: 8,
+    marginBottom: 14,
   },
   filterPill: {
     flex: 1,
-    paddingVertical: 9,
-    borderRadius: 10,
+    paddingVertical: 10,
+    borderRadius: 12,
     backgroundColor: colors.surfaceMuted,
     borderWidth: 1,
     borderColor: colors.border,
     alignItems: 'center',
   },
   filterPillActive: { backgroundColor: colors.primary, borderColor: colors.primary },
-  filterPillText: { fontSize: 11, fontWeight: '700', color: colors.textDark, flexShrink: 1 },
+  filterPillText: { fontSize: 12, fontWeight: '700', color: colors.textDark, flexShrink: 1 },
   scroll: { paddingHorizontal: 18, paddingBottom: 34 },
   emptyCard: {
     backgroundColor: colors.surface,
@@ -193,8 +260,15 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.border,
   },
-  emptyTitle: { fontSize: 15, fontWeight: '800', color: colors.textDark, marginTop: 8, flexShrink: 1 },
-  emptySub: { fontSize: 12, color: colors.textGray, textAlign: 'center', marginTop: 4, lineHeight: 18, flexShrink: 1 },
+  emptyTitle: { fontSize: 15, fontWeight: '800', color: colors.textDark, marginTop: 10, flexShrink: 1 },
+  emptySub: {
+    fontSize: 12.5,
+    color: colors.textGray,
+    textAlign: 'center',
+    marginTop: 5,
+    lineHeight: 18,
+    flexShrink: 1,
+  },
   txCard: {
     backgroundColor: colors.surface,
     borderRadius: 16,
@@ -207,14 +281,22 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 8,
     marginBottom: 8,
+  },
+  badgesGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
   },
   statusBadge: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6 },
   statusBadgeText: { fontSize: 9.5, fontWeight: '800', flexShrink: 1 },
-  refText: { fontSize: 10.5, fontWeight: '700', color: colors.textGray, flexShrink: 1 },
+  catLabel: { fontSize: 10, fontWeight: '800', letterSpacing: 0.3 },
+  refText: { fontSize: 10.5, fontWeight: '600', color: colors.textGray, flexShrink: 1 },
   txMainRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  txTitle: { fontSize: 13, fontWeight: '800', color: colors.textDark, flexShrink: 1 },
+  txTitle: { fontSize: 13.5, fontWeight: '700', color: colors.textDark, flexShrink: 1 },
+  txSubMeta: { fontSize: 11.5, fontWeight: '600', color: colors.textDark, marginTop: 3 },
   txDate: { fontSize: 11, color: colors.textGray, marginTop: 3 },
-  txLinkRef: { fontSize: 10.5, fontWeight: '700', color: colors.bronze, marginTop: 3 },
-  txAmount: { fontSize: 15, fontWeight: '900' },
+  txErrorNote: { fontSize: 11, fontWeight: '600', color: colors.danger, marginTop: 4 },
+  txAmount: { fontSize: 15, fontWeight: '800' },
 });

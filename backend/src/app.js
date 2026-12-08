@@ -67,6 +67,7 @@ const {
   dispatchTargetedNotification,
   listNotificationsForUser,
   markNotificationAsRead,
+  deleteNotificationForUser,
 } = require('./modules/notifications/notificationCenter.service');
 const {
   calculateTwoStageCommission,
@@ -74,16 +75,30 @@ const {
   getWalletTransactionDetail,
   createWompiSandboxTransaction,
   requestAdminWompiRechargeVoid,
+  confirmAdminWompiRechargeVoid,
   executeWompiSandboxPaymentAndWebhook,
   handleWompiSandboxWebhook,
   chargeBookingCommissionByStage,
   refundStage1CommissionOnCancel,
+  releaseRetainedBalanceOnServiceComplete,
+  listProfessionalPayoutAccounts,
+  saveProfessionalPayoutAccount,
+  requestSimulatedProfessionalPayout,
+  listProfessionalWithdrawals,
+  requestProfessionalWithdrawal,
+  resolveProfessionalWithdrawalByAdmin,
 } = require('./modules/wallet/wompiAndCommission.service');
 const {
   updateProfessionalLiveLocation,
   confirmProfessionalArrival,
   getAuthorizedBookingTrackingState,
 } = require('./modules/tracking/realtimeTracking.service');
+const {
+  iniciarSesionKyc,
+  procesarDocumentoKyc,
+  obtenerEstadoSesionKyc,
+  obtenerUrlFirmadaDocumentoKyc,
+} = require('./modules/kyc/kycVerification.service');
 
 function parseBody(req) {
   return new Promise((resolve, reject) => {
@@ -245,6 +260,68 @@ async function handleApiRequest(req, res) {
       sendJson(res, 201, await registrarProfesional(await parseBody(req)));
       return;
     }
+
+    // =========================================================================
+    // MÓDULO KYC: VERIFICACIÓN DE IDENTIDAD (OCR + BIOMETRÍA + STORAGE PRIVADO)
+    // =========================================================================
+    if (method === 'POST' && pathname === '/api/v1/kyc/sessions') {
+      const body = await parseBody(req);
+      sendJson(
+        res,
+        201,
+        await iniciarSesionKyc({
+          rol: body.rol,
+          usuarioId: body.usuario_id || req.headers['x-user-id'] || null,
+          authUserId: body.auth_user_id || null,
+          consentimientoLey1581: body.consentimiento_ley_1581 === true,
+          serviciosOfrecidos: body.servicios_ofrecidos || [],
+        })
+      );
+      return;
+    }
+
+    const kycSessionMatch = pathname.match(/^\/api\/v1\/kyc\/sessions\/([^/]+)$/);
+    if (method === 'GET' && kycSessionMatch) {
+      sendJson(res, 200, obtenerEstadoSesionKyc(decodeURIComponent(kycSessionMatch[1])));
+      return;
+    }
+
+    const kycDocUploadMatch = pathname.match(/^\/api\/v1\/kyc\/sessions\/([^/]+)\/documents$/);
+    if (method === 'POST' && kycDocUploadMatch) {
+      const body = await parseBody(req);
+      const result = await procesarDocumentoKyc({
+        verificacionId: decodeURIComponent(kycDocUploadMatch[1]),
+        tipoDocumento: body.tipo_documento,
+        base64Data: body.base64_data,
+        mimeType: body.mime_type || 'image/jpeg',
+        fileName: body.file_name || 'documento.jpg',
+        serviciosOfrecidos: body.servicios_ofrecidos || null,
+      });
+      sendJson(res, result.exito ? 200 : 422, result);
+      return;
+    }
+
+    const kycSignedUrlMatch = pathname.match(
+      /^\/api\/v1\/kyc\/sessions\/([^/]+)\/documents\/([^/]+)\/signed-url$/
+    );
+    if (method === 'GET' && kycSignedUrlMatch) {
+      const usuario = await autenticarRequest(req).catch(() => null);
+      const solicitanteUserId = usuario?.id || req.headers['x-user-id'] || null;
+      const esRevisorAutorizado =
+        String(usuario?.rol || '').toLowerCase() === 'admin' ||
+        (Array.isArray(usuario?.roles) && usuario.roles.includes('ADMIN'));
+      sendJson(
+        res,
+        200,
+        await obtenerUrlFirmadaDocumentoKyc({
+          verificacionId: decodeURIComponent(kycSignedUrlMatch[1]),
+          tipoDocumento: decodeURIComponent(kycSignedUrlMatch[2]),
+          solicitanteUserId,
+          esRevisorAutorizado,
+        })
+      );
+      return;
+    }
     if (method === 'POST' && pathname === '/api/v1/auth/otp/send') {
       const body = await parseBody(req);
       sendJson(res, 200, await enviarCodigoOTP(body.telefono));
@@ -350,6 +427,37 @@ async function handleApiRequest(req, res) {
         await markNotificationAsRead({
           userId: body.user_id || req.headers['x-user-id'],
           notificationId: matchNotifRead[1],
+          roleTarget: body.role_target || null,
+        })
+      );
+      return;
+    }
+
+    const matchNotifDelete = pathname.match(/^\/api\/v1\/notifications\/([^/]+)$/);
+    if (matchNotifDelete && method === 'DELETE') {
+      const body = await parseBody(req).catch(() => ({}));
+      sendJson(
+        res,
+        200,
+        await deleteNotificationForUser({
+          userId: body.user_id || query.user_id || req.headers['x-user-id'],
+          notificationId: matchNotifDelete[1],
+          roleTarget: body.role_target || query.role_target || null,
+          deleteAll: false,
+        })
+      );
+      return;
+    }
+
+    if (method === 'DELETE' && pathname === '/api/v1/notifications') {
+      const body = await parseBody(req).catch(() => ({}));
+      sendJson(
+        res,
+        200,
+        await deleteNotificationForUser({
+          userId: body.user_id || query.user_id || req.headers['x-user-id'],
+          roleTarget: body.role_target || query.role_target || null,
+          deleteAll: true,
         })
       );
       return;
@@ -364,6 +472,57 @@ async function handleApiRequest(req, res) {
     if (matchWompiVoidReq && method === 'POST') {
       const body = await parseBody(req);
       sendJson(res, 200, await requestAdminWompiRechargeVoid(matchWompiVoidReq[1], body));
+      return;
+    }
+
+    const matchWompiVoidConfirm = pathname.match(
+      /^\/api\/v1\/wallet\/([^/]+)\/wompi\/confirm-void$/
+    );
+    if (matchWompiVoidConfirm && method === 'POST') {
+      const body = await parseBody(req);
+      sendJson(res, 200, await confirmAdminWompiRechargeVoid(matchWompiVoidConfirm[1], body));
+      return;
+    }
+
+    const matchWithdrawalsResolve = pathname.match(
+      /^\/api\/v1\/wallet\/withdrawals\/([^/]+)\/resolve$/
+    );
+    if (matchWithdrawalsResolve && method === 'POST') {
+      const body = await parseBody(req);
+      sendJson(res, 200, await resolveProfessionalWithdrawalByAdmin(matchWithdrawalsResolve[1], body));
+      return;
+    }
+
+    const matchPayoutAccounts = pathname.match(/^\/api\/v1\/wallet\/([^/]+)\/payout-accounts$/);
+    if (matchPayoutAccounts && method === 'GET') {
+      sendJson(res, 200, await listProfessionalPayoutAccounts(matchPayoutAccounts[1]));
+      return;
+    }
+    if (matchPayoutAccounts && method === 'POST') {
+      const body = await parseBody(req);
+      sendJson(res, 201, await saveProfessionalPayoutAccount(matchPayoutAccounts[1], body));
+      return;
+    }
+
+    const matchSimulatedPayouts = pathname.match(/^\/api\/v1\/wallet\/([^/]+)\/payouts$/);
+    if (matchSimulatedPayouts && method === 'POST') {
+      const body = await parseBody(req);
+      sendJson(res, 201, await requestSimulatedProfessionalPayout(matchSimulatedPayouts[1], body));
+      return;
+    }
+
+    const matchWithdrawalsPro = pathname.match(/^\/api\/v1\/wallet\/([^/]+)\/withdrawals$/);
+    if (matchWithdrawalsPro && method === 'GET') {
+      sendJson(res, 200, await listProfessionalWithdrawals(matchWithdrawalsPro[1]));
+      return;
+    }
+    if (matchWithdrawalsPro && method === 'POST') {
+      const body = await parseBody(req);
+      if (body.simular_desembolso || body.destino_tipo) {
+        sendJson(res, 201, await requestSimulatedProfessionalPayout(matchWithdrawalsPro[1], body));
+      } else {
+        sendJson(res, 201, await requestProfessionalWithdrawal(matchWithdrawalsPro[1], body));
+      }
       return;
     }
 
@@ -505,6 +664,24 @@ async function handleApiRequest(req, res) {
         estado: 'en_servicio',
         comision_etapa_2: commStage2,
       });
+      return;
+    }
+
+    const matchCompleteRelease = pathname.match(/^\/api\/v1\/bookings\/([^/]+)\/complete-release$/);
+    if (matchCompleteRelease && method === 'POST') {
+      const body = await parseBody(req);
+      const bookingCode = matchCompleteRelease[1];
+      const proId = body.profesional_id || body.professional_id;
+      const netCop = body.monto_neto_cop ?? body.net_amount_cop ?? null;
+      sendJson(
+        res,
+        200,
+        await releaseRetainedBalanceOnServiceComplete({
+          bookingCode,
+          professionalId: proId,
+          netAmountCop: netCop,
+        })
+      );
       return;
     }
 

@@ -106,6 +106,7 @@ export const WOMPI_OFFICIAL_SANDBOX_DATA = Object.freeze({
 });
 
 const wompiAttemptsLocalCache = new Map();
+const inFlightWompiExecutions = new Map();
 const processedWebhookRefs = new Set();
 const processedVoidWebhookRefs = new Set();
 const processedCommissionStages = new Set();
@@ -274,194 +275,175 @@ export function evaluarParametrosWompiSandbox(paymentMethodType, paymentDetails 
   };
 }
 
-/**
- * Consulta en tiempo real el saldo disponible del profesional directamente en Supabase (`billetera_profesional`),
- * resolviendo tanto `usuario_id` como `perfiles_profesionales.id` para que nunca falle cuando el cliente
- * confirma desde su propia sesión.
- */
-export async function obtenerSaldoRealProfesionalDesdeSupabase(profesionalId) {
-  const candidateIds = new Set();
-  if (profesionalId !== undefined && profesionalId !== null && String(profesionalId).trim() !== '') {
-    candidateIds.add(Number(profesionalId));
+function resolveAuthenticatedProId(explicitProId = null) {
+  if (explicitProId !== undefined && explicitProId !== null && String(explicitProId).trim() !== '') {
+    const n = Number(explicitProId);
+    if (Number.isInteger(n) && n > 0) return n;
   }
-  if (sessionStore.proUser?.usuario_id) candidateIds.add(Number(sessionStore.proUser.usuario_id));
-  if (sessionStore.proUser?.id) candidateIds.add(Number(sessionStore.proUser.id));
-
-  try {
-    // 1. Resolver vínculo en perfiles_profesionales (por si profesionalId es id de perfil o usuario_id)
-    if (profesionalId) {
-      const rowsPro = await SupabaseRepository.select(
-        'perfiles_profesionales',
-        `or=(id.eq.${encodeURIComponent(profesionalId)},usuario_id.eq.${encodeURIComponent(
-          profesionalId
-        )})&select=id,usuario_id,saldo_billetera_cop`
-      ).catch(() => null);
-      if (Array.isArray(rowsPro)) {
-        rowsPro.forEach((p) => {
-          if (p.id) candidateIds.add(Number(p.id));
-          if (p.usuario_id) candidateIds.add(Number(p.usuario_id));
-        });
-      }
-    }
-
-    // 2. Consultar todas las billeteras profesionales en Supabase
-    const allWallets = await SupabaseRepository.select(
-      'billetera_profesional',
-      'select=*&order=saldo_disponible_cop.desc,updated_at.desc'
-    ).catch(() => null);
-
-    if (Array.isArray(allWallets) && allWallets.length > 0) {
-      // Buscar coincidencia exacta con cualquiera de los IDs candidatos del profesional
-      const matchingWallets = allWallets.filter((w) =>
-        candidateIds.has(Number(w.profesional_id))
-      );
-
-      // Si hay coincidencia directa, elegir la de mayor saldo disponible;
-      // si el profesional recargó con el ID por defecto (2) antes de vincular su perfil, usar esa fila si no tiene otra.
-      const chosen =
-        matchingWallets.length > 0
-          ? matchingWallets[0]
-          : allWallets.find((w) => Number(w.profesional_id) === 2) || allWallets[0];
-
-      if (chosen) {
-        const saldoDb = Number(chosen.saldo_disponible_cop) || 0;
-        if (!sessionStore.saldosPorProfesional) {
-          sessionStore.saldosPorProfesional = {};
-        }
-        candidateIds.forEach((cid) => {
-          sessionStore.saldosPorProfesional[String(cid)] = saldoDb;
-        });
-        sessionStore.saldosPorProfesional[String(chosen.profesional_id)] = saldoDb;
-
-        return {
-          walletProId: Number(chosen.profesional_id) || Number(profesionalId) || 2,
-          saldoDisponibleCop: saldoDb,
-          walletRow: chosen,
-        };
-      }
-    }
-  } catch (_err) {}
-
-  const fallbackSaldo = Number(sessionStore.wallet?.saldo_disponible_cop) || 0;
-  return {
-    walletProId: Number(profesionalId) || 2,
-    saldoDisponibleCop: fallbackSaldo,
-    walletRow: null,
-  };
+  const sessionPro =
+    sessionStore.proUser?.usuario_id ||
+    sessionStore.userId ||
+    sessionStore.proUser?.id ||
+    sessionStore.clientUser?.id ||
+    null;
+  const nSession = Number(sessionPro);
+  return Number.isInteger(nSession) && nSession > 0 ? nSession : null;
 }
 
 /**
- * Si el profesional no tiene saldo disponible (o su saldo no cubre la comisión mínima de sus servicios),
- * desactiva automáticamente todos sus servicios tanto en memoria como en Supabase (`catalogo_servicios_app`)
- * para que NO se muestren a los clientes ni queden activos.
+ * Consulta en tiempo real el saldo disponible del usuario/profesional directamente en Supabase (`billetera_profesional`).
+ * - NUNCA hereda ni asigna billeteras de otros usuarios (`profesional_id = 2` ni `allWallets[0]`).
+ * - Si el usuario aún no tiene fila en `billetera_profesional`, la inicializa en $0 COP exactos (`ON CONFLICT DO NOTHING`).
  */
-export async function desactivarServiciosDeProfesionalSinSaldo(
-  profesionalId,
-  saldoActualCop = 0
-) {
-  const saldo = Number(saldoActualCop) || 0;
-  const candidateIds = new Set();
-  if (profesionalId) candidateIds.add(String(profesionalId));
-  if (sessionStore.proUser?.usuario_id) candidateIds.add(String(sessionStore.proUser.usuario_id));
-  if (sessionStore.proUser?.id) candidateIds.add(String(sessionStore.proUser.id));
+export async function obtenerSaldoRealProfesionalDesdeSupabase(profesionalId) {
+  const targetId = resolveAuthenticatedProId(profesionalId);
+  if (!targetId) {
+    return {
+      walletProId: null,
+      saldoDisponibleCop: 0,
+      walletRow: null,
+    };
+  }
 
-  if (Array.isArray(sessionStore.catalogoServicios)) {
-    sessionStore.catalogoServicios = sessionStore.catalogoServicios.map((srv) => {
-      const esDelProfesional =
-        !srv.profesional_id ||
-        candidateIds.size === 0 ||
-        candidateIds.has(String(srv.profesional_id));
-      if (!esDelProfesional) return srv;
+  const candidateIds = new Set([targetId]);
+  let primaryUsuarioId = targetId;
 
-      const comisionMinimaServicio = Math.max(
-        300,
-        Math.round((Number(srv.priceCop) || 10000) * 0.03)
-      );
-      if (saldo <= 0 || saldo < comisionMinimaServicio) {
-        if (srv.active) {
-          SupabaseRepository.patch(
-            'catalogo_servicios_app',
-            `codigo_servicio=eq.${encodeURIComponent(srv.id)}`,
-            { active: false, updated_at: new Date().toISOString() }
-          ).catch(() => {});
+  try {
+    const rowsPro = await SupabaseRepository.select(
+      'perfiles_profesionales',
+      `or=(id.eq.${encodeURIComponent(targetId)},usuario_id.eq.${encodeURIComponent(
+        targetId
+      )})&select=id,usuario_id`
+    ).catch(() => null);
+    if (Array.isArray(rowsPro) && rowsPro.length > 0) {
+      rowsPro.forEach((p) => {
+        if (p?.usuario_id) {
+          candidateIds.add(Number(p.usuario_id));
+          primaryUsuarioId = Number(p.usuario_id);
         }
-        return {
-          ...srv,
-          active: false,
-          bloqueadoPorSinSaldo: true,
-        };
-      }
-      return {
-        ...srv,
-        bloqueadoPorSinSaldo: false,
-      };
-    });
-  }
+        if (p?.id) candidateIds.add(Number(p.id));
+      });
+    }
 
-  if (saldo <= 0) {
-    try {
-      if (profesionalId) {
-        await SupabaseRepository.patch(
-          'catalogo_servicios_app',
-          `profesional_id=eq.${encodeURIComponent(profesionalId)}`,
-          { active: false, updated_at: new Date().toISOString() }
-        ).catch(() => {});
+    const idsCsv = Array.from(candidateIds)
+      .filter((n) => Number.isInteger(n) && n > 0)
+      .join(',');
+
+    const matchingWallets = idsCsv
+      ? await SupabaseRepository.select(
+          'billetera_profesional',
+          `profesional_id=in.(${idsCsv})&select=*&order=updated_at.desc`
+        ).catch(() => null)
+      : [];
+
+    if (Array.isArray(matchingWallets) && matchingWallets.length > 0) {
+      // Priorizar la fila vinculada a usuario_id principal
+      const chosen =
+        matchingWallets.find((w) => Number(w.profesional_id) === primaryUsuarioId) ||
+        matchingWallets[0];
+      const saldoDb = Math.max(0, Number(chosen.saldo_disponible_cop) || 0);
+
+      if (!sessionStore.saldosPorProfesional) {
+        sessionStore.saldosPorProfesional = {};
       }
-      await SupabaseRepository.patch(
-        'catalogo_servicios_app',
-        'active=eq.true&profesional_id=is.null',
-        { active: false, updated_at: new Date().toISOString() }
-      ).catch(() => {});
-    } catch (_e) {}
+      candidateIds.forEach((cid) => {
+        sessionStore.saldosPorProfesional[String(cid)] = saldoDb;
+      });
+
+      return {
+        walletProId: Number(chosen.profesional_id) || primaryUsuarioId,
+        saldoDisponibleCop: saldoDb,
+        walletRow: chosen,
+      };
+    }
+
+    // Si aún no tiene billetera en BD, inicializarla en $0 COP exactos sin sobrescribir
+    const createdRows = await SupabaseRepository.insertIgnore(
+      'billetera_profesional',
+      {
+        profesional_id: primaryUsuarioId,
+        saldo_disponible_cop: 0,
+        total_recargado_cop: 0,
+        total_comisiones_pagadas_cop: 0,
+        recarga_minima_cop: 10000,
+      },
+      'profesional_id'
+    ).catch(() => null);
+
+    const createdRow = Array.isArray(createdRows) && createdRows[0] ? createdRows[0] : null;
+    if (!sessionStore.saldosPorProfesional) sessionStore.saldosPorProfesional = {};
+    candidateIds.forEach((cid) => {
+      sessionStore.saldosPorProfesional[String(cid)] = 0;
+    });
+
+    return {
+      walletProId: primaryUsuarioId,
+      saldoDisponibleCop: 0,
+      walletRow: createdRow || {
+        profesional_id: primaryUsuarioId,
+        saldo_disponible_cop: 0,
+        total_recargado_cop: 0,
+        total_comisiones_pagadas_cop: 0,
+      },
+    };
+  } catch (_err) {
+    return {
+      walletProId: primaryUsuarioId,
+      saldoDisponibleCop: 0,
+      walletRow: null,
+    };
   }
+}
+
+/**
+ * Mantiene compatibilidad de exportación sin apagar servicios automáticamente cuando el saldo inicial es $0 COP.
+ */
+export async function desactivarServiciosDeProfesionalSinSaldo() {
+  return;
 }
 
 export async function sincronizarBilleteraDesdeSupabase(customProId = null) {
-  const proId =
-    customProId ||
-    sessionStore.proUser?.usuario_id ||
-    sessionStore.proUser?.id ||
-    sessionStore.userId ||
-    2;
+  const proId = resolveAuthenticatedProId(customProId);
+  if (!proId) {
+    sessionStore.wallet.saldo_disponible_cop = 0;
+    sessionStore.wallet.total_recargado_cop = 0;
+    sessionStore.wallet.total_comisiones_pagadas_cop = 0;
+    sessionStore.wallet.transacciones = [];
+    return sessionStore.wallet;
+  }
 
   try {
     const { walletProId, saldoDisponibleCop, walletRow } =
       await obtenerSaldoRealProfesionalDesdeSupabase(proId);
 
-    if (walletRow) {
-      sessionStore.wallet.saldo_disponible_cop = saldoDisponibleCop;
-      sessionStore.wallet.total_recargado_cop = Number(walletRow.total_recargado_cop) || 0;
-      sessionStore.wallet.total_comisiones_pagadas_cop =
-        Number(walletRow.total_comisiones_pagadas_cop) || 0;
-      sessionStore.wallet.comisiones_ganadas_plataforma_cop =
-        Number(
-          walletRow.comisiones_ganadas_plataforma_cop ?? walletRow.total_comisiones_pagadas_cop
-        ) || 0;
-      sessionStore.wallet.pendiente_conciliacion_cop =
-        Number(
-          walletRow.pendiente_conciliacion_cop ?? walletRow.saldo_pendiente_conciliacion_cop
-        ) || 0;
-      sessionStore.wallet.estado_billetera =
-        walletRow.estado_billetera ||
-        (sessionStore.wallet.saldo_disponible_cop >= 10000 ? 'ACTIVE' : 'LOW_BALANCE');
-    }
+    sessionStore.wallet.saldo_disponible_cop = saldoDisponibleCop;
+    sessionStore.wallet.total_recargado_cop = Number(walletRow?.total_recargado_cop) || 0;
+    sessionStore.wallet.saldo_retenido_cop = Math.max(
+      0,
+      Number(walletRow?.saldo_retenido_cop) || 0
+    );
+    sessionStore.wallet.total_comisiones_pagadas_cop =
+      Number(walletRow?.total_comisiones_pagadas_cop) || 0;
+    sessionStore.wallet.comisiones_ganadas_plataforma_cop =
+      Number(
+        walletRow?.comisiones_ganadas_plataforma_cop ?? walletRow?.total_comisiones_pagadas_cop
+      ) || 0;
+    sessionStore.wallet.pendiente_conciliacion_cop =
+      Number(
+        walletRow?.pendiente_conciliacion_cop ?? walletRow?.saldo_pendiente_conciliacion_cop
+      ) || 0;
+    sessionStore.wallet.estado_billetera =
+      walletRow?.estado_billetera ||
+      (sessionStore.wallet.saldo_disponible_cop >= 10000 ? 'ACTIVE' : 'LOW_BALANCE');
 
-    sessionStore.proUser.activo_por_saldo = sessionStore.wallet.saldo_disponible_cop >= 300;
-
-    // Si el profesional no tiene saldo, desactivar automáticamente todos sus servicios
-    if (sessionStore.wallet.saldo_disponible_cop <= 0) {
-      await desactivarServiciosDeProfesionalSinSaldo(
-        walletProId,
-        sessionStore.wallet.saldo_disponible_cop
-      );
-    }
+    sessionStore.proUser.activo_por_saldo = true;
 
     const rowsTx = await SupabaseRepository.select(
       'transacciones_billetera',
-      `profesional_id=eq.${encodeURIComponent(walletProId)}&order=created_at.desc&limit=50`
+      `profesional_id=eq.${encodeURIComponent(walletProId || proId)}&order=created_at.desc&limit=50`
     ).catch(() => null);
 
-    if (Array.isArray(rowsTx) && rowsTx.length > 0) {
+    if (Array.isArray(rowsTx)) {
       sessionStore.wallet.transacciones = rowsTx.map((tx) => ({
         id: tx.referencia || `tx-${tx.id}`,
         db_id: tx.id,
@@ -488,12 +470,168 @@ export async function sincronizarBilleteraDesdeSupabase(customProId = null) {
   return sessionStore.wallet;
 }
 
+/**
+ * Clasifica un movimiento financiero real según el nuevo modelo de negocio de Beauty Flash:
+ * - 'retiro'            : solicitudes de retiro y reembolsos por retiro rechazado/fallido
+ * - 'comision'          : comisiones cobradas por Beauty Flash sobre servicios pagados
+ * - 'ganancia'          : ganancias netas generadas por servicios pagados por clientes
+ * - 'recarga_historica' : recargas prepago antiguas (conservadas en BD para auditoría, excluidas de nuevos filtros)
+ */
+export function clasificarMovimientoBilletera(tx) {
+  if (!tx) return 'recarga_historica';
+  const tipo = String(tx.tipo || tx.type || '').toLowerCase();
+  const metodo = String(tx.metodo_pago || '').toUpperCase();
+  const desc = String(tx.descripcion || tx.description || '').toLowerCase();
+
+  if (
+    tipo.includes('retiro') ||
+    tipo.includes('withdrawal') ||
+    tipo.includes('payout')
+  ) {
+    return 'retiro';
+  }
+
+  if (
+    tipo.includes('comision') ||
+    tipo.includes('commission') ||
+    tipo === 'reembolso_comision'
+  ) {
+    return 'comision';
+  }
+
+  if (
+    tipo === 'liberacion_saldo_servicio' ||
+    tipo === 'pago_retenido_servicio' ||
+    Boolean(tx.codigo_reserva) ||
+    metodo.includes('TARJETA_CLIENTE') ||
+    metodo.includes('EFECTIVO') ||
+    desc.includes('neto 90%') ||
+    desc.includes('ganancia')
+  ) {
+    return 'ganancia';
+  }
+
+  return 'recarga_historica';
+}
+
+export function filtrarHistorialMovimientos(movimientos = [], filtro = 'todos') {
+  const f = String(filtro || 'todos').toLowerCase();
+  return (Array.isArray(movimientos) ? movimientos : []).filter((m) => {
+    const cat = m.categoria_movimiento || clasificarMovimientoBilletera(m);
+    if (cat === 'recarga_historica') return false;
+    if (f === 'retiros') return cat === 'retiro';
+    if (f === 'comisiones') return cat === 'comision';
+    return cat === 'ganancia' || cat === 'comision' || cat === 'retiro';
+  });
+}
+
+/**
+ * Consulta y unifica en tiempo real desde Supabase (`transacciones_billetera` + `retiros_profesional`)
+ * el historial financiero real del profesional sin duplicar operaciones y reflejando el estado vivo de cada retiro.
+ */
+export async function obtenerHistorialMovimientosProfesional(profesionalId = null) {
+  await sincronizarBilleteraDesdeSupabase(profesionalId).catch(() => {});
+  const proId = resolveAuthenticatedProId(profesionalId);
+
+  let retirosDb = [];
+  if (proId) {
+    const apiRes = await callBackendApi(`/wallet/${proId}/withdrawals`, 'GET').catch(() => null);
+    if (apiRes?.exito && Array.isArray(apiRes.retiros)) {
+      retirosDb = apiRes.retiros;
+    } else {
+      const rowsRet = await SupabaseRepository.select(
+        'retiros_profesional',
+        `profesional_id=eq.${encodeURIComponent(proId)}&select=*&order=created_at.desc&limit=60`
+      ).catch(() => null);
+      if (Array.isArray(rowsRet)) retirosDb = rowsRet;
+    }
+  }
+
+  // Mapa canónico de retiros por referencia para evitar duplicados y mostrar estado real actualizado
+  const retirosPorRef = new Map();
+  const movimientosUnificados = [];
+  const refsVistas = new Set();
+
+  retirosDb.forEach((r) => {
+    const ref = String(r.referencia_simulada || r.referencia || `RET-${r.id}`);
+    retirosPorRef.set(ref, r);
+    const destino =
+      r.destino_detalle ||
+      `${r.marca_tarjeta || 'Cuenta'} •••• ${r.ultimos_4 || '0000'}`;
+    const fechaObj = new Date(r.created_at || r.updated_at || Date.now());
+    const itemRetiro = {
+      id: `wd-${r.id || ref}`,
+      db_id: r.id,
+      tipo: 'retiro',
+      categoria_movimiento: 'retiro',
+      monto_cop: Math.abs(Math.round(Number(r.monto_cop) || 0)),
+      signo: -1,
+      estado: String(r.estado || 'PENDIENTE').toUpperCase(),
+      referencia: ref,
+      metodo_pago: destino,
+      destino_tipo: r.destino_tipo || r.marca_tarjeta || 'CUENTA',
+      destino_detalle: destino,
+      motivo_fallo: r.motivo_fallo || r.observacion_admin || null,
+      descripcion: `Retiro de ganancias • ${destino}`,
+      saldo_anterior_cop: null,
+      saldo_posterior_cop: null,
+      created_at: r.created_at || r.updated_at || new Date().toISOString(),
+      creado_en: fechaObj.toLocaleString('es-CO', { dateStyle: 'short', timeStyle: 'short' }),
+    };
+    refsVistas.add(ref);
+    movimientosUnificados.push(itemRetiro);
+  });
+
+  (sessionStore.wallet?.transacciones || []).forEach((tx) => {
+    if (!tx) return;
+    const ref = String(tx.referencia || tx.id || '');
+    const categoria = clasificarMovimientoBilletera(tx);
+
+    // Conservar recargas históricas en BD para auditoría, pero no exponerlas como movimientos del nuevo modelo
+    if (categoria === 'recarga_historica') return;
+
+    // Si es un retiro ya representado con estado vivo desde retiros_profesional, enriquecer saldo y no duplicar
+    if (categoria === 'retiro' && tx.tipo === 'retiro' && ref && retirosPorRef.has(ref)) {
+      const target = movimientosUnificados.find((m) => m.referencia === ref);
+      if (target) {
+        target.saldo_anterior_cop = tx.saldo_anterior_cop ?? target.saldo_anterior_cop;
+        target.saldo_posterior_cop = tx.saldo_posterior_cop ?? target.saldo_posterior_cop;
+      }
+      return;
+    }
+
+    const dedupKey = `${categoria}:${ref || tx.db_id || tx.id}`;
+    if (refsVistas.has(dedupKey)) return;
+    refsVistas.add(dedupKey);
+
+    movimientosUnificados.push({
+      ...tx,
+      categoria_movimiento: categoria,
+      signo:
+        categoria === 'retiro' && tx.tipo !== 'reembolso_retiro'
+          ? -1
+          : categoria === 'comision' && tx.tipo !== 'reembolso_comision'
+          ? -1
+          : Number(tx.signo) || 1,
+    });
+  });
+
+  movimientosUnificados.sort((a, b) => {
+    const tA = Date.parse(a.created_at || '') || 0;
+    const tB = Date.parse(b.created_at || '') || 0;
+    return tB - tA;
+  });
+
+  return movimientosUnificados;
+}
+
 export async function iniciarTransaccionWompiSandbox({
   montoCop,
   metodoPago = 'CARD',
   purpose = 'WALLET_RECHARGE',
   bookingCode = null,
   netProfessionalCop = null,
+  profesionalId = null,
 }) {
   const monto = Math.round(Number(montoCop));
   if (!Number.isFinite(monto) || !Number.isInteger(monto) || monto <= 0) {
@@ -509,36 +647,76 @@ export async function iniciarTransaccionWompiSandbox({
     throw new Error('El monto máximo permitido por transacción en Sandbox es $5.000.000 COP.');
   }
 
-  const proId =
-    sessionStore.proUser?.usuario_id ||
-    sessionStore.proUser?.id ||
-    sessionStore.userId ||
-    2;
+  const proId = resolveAuthenticatedProId(profesionalId);
+  if (!proId) {
+    throw new Error('Debes iniciar sesión antes de iniciar una transacción en Wompi.');
+  }
 
+  const normalizedPurpose = esPagoServicio ? 'SERVICE_PAYMENT' : 'WALLET_RECHARGE';
+
+  // 1. Intentar primero mediante el backend seguro (genera firma SHA-256 oficial con WOMPI_INTEGRITY_SECRET y crea intento PENDING)
   const apiRes = await callBackendApi(
     `/wallet/${proId}/wompi/create-transaction`,
     'POST',
     {
       amount_cop: monto,
       payment_method_type: metodoPago,
-      purpose: esPagoServicio ? 'SERVICE_PAYMENT' : 'WALLET_RECHARGE',
+      purpose: normalizedPurpose,
       booking_code: bookingCode,
       net_professional_cop: netProfessionalCop,
     }
   ).catch(() => null);
 
   if (apiRes?.exito && apiRes.wompi_sandbox) {
-    wompiAttemptsLocalCache.set(apiRes.wompi_sandbox.reference, {
+    const fromBackend = {
       ...apiRes.wompi_sandbox,
       professional_id: proId,
-      payment_method_type: metodoPago,
-      purpose: esPagoServicio ? 'SERVICE_PAYMENT' : 'WALLET_RECHARGE',
+      payment_method_type: String(metodoPago).toUpperCase(),
+      purpose: normalizedPurpose,
       booking_code: bookingCode,
       net_professional_cop: netProfessionalCop,
-    });
-    return apiRes.wompi_sandbox;
+      status: 'PENDING',
+    };
+    wompiAttemptsLocalCache.set(fromBackend.reference, fromBackend);
+    return fromBackend;
   }
 
+  // 2. Respaldo en servidor Supabase mediante RPC SECURITY DEFINER (`crear_intento_wompi`)
+  //    Calcula la firma real SHA-256 en PostgreSQL sin exponer WOMPI_INTEGRITY_SECRET en la app móvil
+  //    y registra la transacción estrictamente en estado PENDING (sin acreditar saldo).
+  const rpcAttempt = await SupabaseRepository.rpc('crear_intento_wompi', {
+    p_professional_id: Number(proId),
+    p_amount_cop: monto,
+    p_payment_method_type: String(metodoPago).toUpperCase(),
+    p_purpose: normalizedPurpose,
+    p_booking_code: bookingCode || null,
+  }).catch(() => null);
+
+  if (rpcAttempt && rpcAttempt.reference && rpcAttempt.signature_integrity) {
+    const attemptFromRpc = {
+      professional_id: proId,
+      reference: rpcAttempt.reference,
+      idempotency_key: rpcAttempt.idempotency_key || `idemp-${rpcAttempt.reference}`,
+      provider: 'WOMPI_SANDBOX',
+      environment: WOMPI_SANDBOX_API_URL,
+      public_key: WOMPI_PUBLIC_SANDBOX_KEY,
+      amount_cop: monto,
+      amount_in_cents: Number(rpcAttempt.amount_in_cents) || monto * 100,
+      currency: 'COP',
+      signature_integrity: rpcAttempt.signature_integrity,
+      server_signed: true,
+      payment_method_type: String(metodoPago).toUpperCase(),
+      purpose: normalizedPurpose,
+      booking_code: bookingCode,
+      net_professional_cop: netProfessionalCop,
+      status: 'PENDING',
+    };
+    wompiAttemptsLocalCache.set(attemptFromRpc.reference, attemptFromRpc);
+    return attemptFromRpc;
+  }
+
+  // 3. Respaldo local en estado PENDING (NO inserta directamente en payment_attempts antes del cobro
+  //    para impedir cualquier auto-aprobación si la migración SQL aún no se ha corrido)
   const prefix = esPagoServicio ? 'BF-SRV' : 'BF-WOMPI';
   const reference = `${prefix}-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
   const amountInCents = monto * 100;
@@ -555,8 +733,9 @@ export async function iniciarTransaccionWompiSandbox({
     amount_in_cents: amountInCents,
     currency: 'COP',
     signature_integrity: signatureIntegrity,
+    server_signed: false,
     payment_method_type: String(metodoPago).toUpperCase(),
-    purpose: esPagoServicio ? 'SERVICE_PAYMENT' : 'WALLET_RECHARGE',
+    purpose: normalizedPurpose,
     booking_code: bookingCode,
     net_professional_cop: netProfessionalCop,
     status: 'PENDING',
@@ -566,12 +745,50 @@ export async function iniciarTransaccionWompiSandbox({
   return attemptData;
 }
 
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function consultarEstadoRealTransaccionWompi(wompiTxId, maxPoll = 5) {
+  if (!wompiTxId) return null;
+  let lastData = null;
+  for (let i = 0; i < maxPoll; i++) {
+    try {
+      const res = await fetch(`${WOMPI_SANDBOX_API_URL}/transactions/${encodeURIComponent(wompiTxId)}`);
+      if (res.ok) {
+        const json = await res.json().catch(() => ({}));
+        if (json?.data) {
+          lastData = json.data;
+          const st = String(lastData.status || '').toUpperCase();
+          if (st && st !== 'PENDING') {
+            return lastData;
+          }
+        }
+      }
+    } catch (_e) {}
+    if (i < maxPoll - 1) {
+      await sleepMs(1100);
+    }
+  }
+  return lastData;
+}
+
 async function registrarEnWompiSandboxConLlavePublica({
   attempt,
   paymentMethodType,
   paymentDetails,
 }) {
   try {
+    // Usar SIEMPRE la firma SHA-256 generada en backend/RPC (nunca simular localmente sin firma válida)
+    const signature = attempt?.signature_integrity || attempt?.integrity_signature;
+    if (!signature || attempt?.server_signed === false) {
+      return {
+        ok: false,
+        error:
+          'No se obtuvo firma de integridad SHA-256 del servidor. Verifica que el backend esté activo (EXPO_PUBLIC_API_URL en .env) o que el RPC crear_intento_wompi esté instalado en Supabase.',
+      };
+    }
+
     const merchRes = await fetch(
       `${WOMPI_SANDBOX_API_URL}/merchants/${WOMPI_PUBLIC_SANDBOX_KEY}`
     );
@@ -580,16 +797,23 @@ async function registrarEnWompiSandboxConLlavePublica({
       merchJson?.data?.presigned_acceptance?.acceptance_token;
     const personalDataAuthToken =
       merchJson?.data?.presigned_personal_data_auth?.acceptance_token || undefined;
-    if (!acceptanceToken) return null;
+    if (!acceptanceToken) {
+      return {
+        ok: false,
+        error:
+          merchJson?.error?.reason ||
+          'Wompi Sandbox no devolvió acceptance_token. Verifica EXPO_PUBLIC_WOMPI_PUBLIC_KEY.',
+      };
+    }
 
     const type = String(paymentMethodType || 'CARD').toUpperCase();
     let paymentMethodPayload = null;
 
     if (type === 'CARD' || type === 'CARD_SANDBOX') {
-      const cleanCard = String(paymentDetails.card_number || '4242424242424242').replace(
-        /\D/g,
-        ''
-      );
+      const cleanCard = String(paymentDetails.card_number || '').replace(/\D/g, '');
+      if (!cleanCard) {
+        return { ok: false, error: 'Número de tarjeta inválido para Wompi Sandbox.' };
+      }
       const [expMonth = '08', expYear = '29'] = String(
         paymentDetails.exp_date || '08/29'
       ).split('/');
@@ -604,7 +828,7 @@ async function registrarEnWompiSandboxConLlavePublica({
           cvc: String(paymentDetails.cvc || '123'),
           exp_month: expMonth.trim().padStart(2, '0'),
           exp_year: expYear.trim().slice(-2),
-          card_holder: String(paymentDetails.card_holder || 'EDWIN RODRIGUEZ'),
+          card_holder: String(paymentDetails.card_holder || 'APPROVED'),
         }),
       });
       const tokJson = await tokRes.json().catch(() => ({}));
@@ -614,19 +838,24 @@ async function registrarEnWompiSandboxConLlavePublica({
           token: tokJson.data.id,
           installments: 1,
         };
+      } else {
+        return {
+          ok: false,
+          error:
+            tokJson?.error?.messages
+              ? JSON.stringify(tokJson.error.messages)
+              : tokJson?.error?.reason || `Wompi rechazó la tokenización de tarjeta (HTTP ${tokRes.status}).`,
+        };
       }
     } else if (type === 'NEQUI' || type === 'NEQUI_SANDBOX') {
       paymentMethodPayload = {
         type: 'NEQUI',
-        phone_number: String(paymentDetails.phone_number || '3991111111').replace(
-          /\D/g,
-          ''
-        ),
+        phone_number: String(paymentDetails.phone_number || '').replace(/\D/g, ''),
       };
-    } else if (type === 'BANCOLOMBIA_QR') {
+    } else if (type === 'BANCOLOMBIA_QR' || type === 'BANCOLOMBIA_TRANSFER') {
       paymentMethodPayload = {
         type: 'BANCOLOMBIA_QR',
-        payment_description: 'Recarga Billetera BeautyFlash',
+        payment_description: 'Pago BeautyFlash Sandbox',
         sandbox_status: String(paymentDetails.sandbox_status || 'APPROVED'),
       };
     } else if (type === 'PSE' || type === 'PSE_SANDBOX') {
@@ -638,17 +867,19 @@ async function registrarEnWompiSandboxConLlavePublica({
         financial_institution_code: String(
           paymentDetails.financial_institution_code || '1'
         ),
-        payment_description: 'Recarga Billetera BeautyFlash',
+        payment_description: 'Pago BeautyFlash Sandbox',
       };
     }
 
-    if (!paymentMethodPayload) return null;
+    if (!paymentMethodPayload) {
+      return { ok: false, error: `Método ${type} no soportado para envío directo a Wompi.` };
+    }
 
-    const signature = generarFirmaIntegridadWompi(
-      attempt.reference,
-      attempt.amount_in_cents,
-      'COP'
-    );
+    const customerEmail =
+      String(paymentDetails?.customer_email || '').trim() ||
+      sessionStore.clientUser?.correo ||
+      sessionStore.proUser?.correo ||
+      'cliente@beautyflash.co';
 
     const createRes = await fetch(`${WOMPI_SANDBOX_API_URL}/transactions`, {
       method: 'POST',
@@ -661,10 +892,7 @@ async function registrarEnWompiSandboxConLlavePublica({
         ...(personalDataAuthToken ? { accept_personal_auth: personalDataAuthToken } : {}),
         amount_in_cents: attempt.amount_in_cents,
         currency: 'COP',
-        customer_email:
-          sessionStore.proUser?.correo ||
-          sessionStore.clientUser?.correo ||
-          'edwinsro17@gmail.com',
+        customer_email: customerEmail,
         reference: attempt.reference,
         signature,
         payment_method: paymentMethodPayload,
@@ -672,16 +900,36 @@ async function registrarEnWompiSandboxConLlavePublica({
     });
 
     const createJson = await createRes.json().catch(() => ({}));
-    return createJson?.data || null;
-  } catch (_err) {
-    return null;
+    const createdTx = createJson?.data || null;
+    if (!createdTx?.id) {
+      return {
+        ok: false,
+        error:
+          createJson?.error?.messages
+            ? JSON.stringify(createJson.error.messages)
+            : createJson?.error?.reason || `Wompi Sandbox rechazó la transacción (HTTP ${createRes.status}).`,
+      };
+    }
+
+    // Si Wompi devuelve inicialmente PENDING (procesamiento asíncrono en Sandbox), consultar estado final real
+    if (String(createdTx.status || '').toUpperCase() === 'PENDING') {
+      const polled = await consultarEstadoRealTransaccionWompi(createdTx.id, 6);
+      if (polled) return { ok: true, tx: polled };
+    }
+
+    return { ok: true, tx: createdTx };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err?.message || 'Error de conexión con la API de Wompi Sandbox.',
+    };
   }
 }
 
 export async function procesarConfirmacionWebhookWompiSandbox({
   reference,
-  status = 'APPROVED',
-  metodoDetalle = 'Tarjeta •••• 4242',
+  status = 'PENDING',
+  metodoDetalle = 'Tarjeta',
   statusMessage = '',
   wompiTransactionId = null,
   purpose = null,
@@ -700,114 +948,107 @@ export async function procesarConfirmacionWebhookWompiSandbox({
       acreditado: false,
       status: 'APPROVED',
       reference: cleanRef,
-      wompi_transaction_id: wompiTransactionId || `11004-${cleanRef}`,
+      wompi_transaction_id: wompiTransactionId || null,
       method_label: metodoDetalle,
       status_message:
-        'Evento de webhook repetido detectado por el sistema de idempotencia: el saldo no fue duplicado.',
+        'Evento de transacción repetido detectado por idempotencia: el saldo no fue duplicado.',
       saldo_disponible_cop: sessionStore.wallet.saldo_disponible_cop,
-      mensaje: 'Este evento de webhook ya fue procesado anteriormente (idempotencia activa).',
+      mensaje: 'Esta transacción ya fue conciliada anteriormente (idempotencia activa).',
     };
   }
 
-  const proId =
-    sessionStore.proUser?.usuario_id ||
-    sessionStore.proUser?.id ||
-    sessionStore.userId ||
-    2;
+  const attempt = wompiAttemptsLocalCache.get(cleanRef);
+  const proId = resolveAuthenticatedProId(attempt?.professional_id);
+  if (!proId) {
+    throw new Error('No se encontró un usuario autenticado válido para conciliar la transacción.');
+  }
 
-  const attempt = wompiAttemptsLocalCache.get(cleanRef) || {
+  const effectiveAttempt = attempt || {
     reference: cleanRef,
-    amount_cop: 20000,
-    amount_in_cents: 2000000,
+    amount_cop: 0,
+    amount_in_cents: 0,
     professional_id: proId,
     payment_method_type: 'CARD',
     purpose: cleanRef.startsWith('BF-SRV-') ? 'SERVICE_PAYMENT' : 'WALLET_RECHARGE',
   };
 
   const resolvedPurpose = String(
-    purpose || attempt.purpose || (cleanRef.startsWith('BF-SRV-') ? 'SERVICE_PAYMENT' : 'WALLET_RECHARGE')
+    purpose ||
+      effectiveAttempt.purpose ||
+      (cleanRef.startsWith('BF-SRV-') ? 'SERVICE_PAYMENT' : 'WALLET_RECHARGE')
   ).toUpperCase();
   const esPagoServicio = resolvedPurpose === 'SERVICE_PAYMENT';
 
-  // Normalizar monto exacto en COP (si solo viniera en centavos, dividir entre 100)
   const amountCopExacto =
-    Number(attempt.amount_cop) > 0
-      ? Math.round(Number(attempt.amount_cop))
-      : Math.round((Number(attempt.amount_in_cents) || 0) / 100);
-  attempt.amount_cop = amountCopExacto;
-  attempt.amount_in_cents = amountCopExacto * 100;
-  attempt.purpose = resolvedPurpose;
+    Number(effectiveAttempt.amount_cop) > 0
+      ? Math.round(Number(effectiveAttempt.amount_cop))
+      : Math.round((Number(effectiveAttempt.amount_in_cents) || 0) / 100);
 
-  const txIdWompi = wompiTransactionId || `11004-${Date.now()}`;
-  const realSig = generarFirmaIntegridadWompi(
-    cleanRef,
-    attempt.amount_in_cents || 2000000,
-    'COP'
-  );
+  if (amountCopExacto <= 0) {
+    throw new Error('Monto de transacción inválido para conciliación Wompi.');
+  }
 
-  attempt.status = normalizedStatus;
-  attempt.wompi_transaction_id = txIdWompi;
-  attempt.webhook_verified = true;
-  wompiAttemptsLocalCache.set(cleanRef, attempt);
+  effectiveAttempt.amount_cop = amountCopExacto;
+  effectiveAttempt.amount_in_cents = amountCopExacto * 100;
+  effectiveAttempt.purpose = resolvedPurpose;
 
-  await SupabaseRepository.insert(
-    'payment_attempts',
-    {
-      professional_id: Number(proId) || 2,
-      reference: cleanRef,
-      idempotency_key: `idemp-${cleanRef}`,
-      provider: 'WOMPI_SANDBOX',
-      amount_cop: Number(attempt.amount_cop) || 20000,
-      amount_in_cents: Number(attempt.amount_in_cents) || 2000000,
-      currency: 'COP',
-      integrity_signature: realSig,
-      wompi_transaction_id: txIdWompi,
-      payment_method_type: String(attempt.payment_method_type || 'CARD').toUpperCase(),
-      status: normalizedStatus,
-      webhook_verified: true,
-      updated_at: new Date().toISOString(),
-    },
-    'reference'
-  ).catch(() => {});
+  const txIdWompi = wompiTransactionId || effectiveAttempt.wompi_transaction_id || null;
+  effectiveAttempt.status = normalizedStatus;
+  if (txIdWompi) effectiveAttempt.wompi_transaction_id = txIdWompi;
+  effectiveAttempt.webhook_verified = normalizedStatus !== 'PENDING';
+  wompiAttemptsLocalCache.set(cleanRef, effectiveAttempt);
 
-  const backendWebhook = await callBackendApi('/webhooks/wompi', 'POST', {
-    event: 'transaction.updated',
-    timestamp: Math.floor(Date.now() / 1000),
-    signature: { checksum: 'SANDBOX_AUTO_SIGN' },
-    data: {
-      transaction: {
-        id: txIdWompi,
-        reference: cleanRef,
-        amount_in_cents: attempt.amount_in_cents,
-        currency: 'COP',
-        status: normalizedStatus,
-        purpose: resolvedPurpose,
-        net_professional_cop: attempt.net_professional_cop || null,
-        payment_method_type: attempt.payment_method_type || 'CARD',
-        payment_method: {
-          extra: { method_label: metodoDetalle },
-        },
-      },
-    },
+  // 1. Intentar conciliación atómica mediante RPC de Supabase (`conciliar_transaccion_wompi`)
+  const rpcConciliacion = await SupabaseRepository.rpc('conciliar_transaccion_wompi', {
+    p_professional_id: Number(proId),
+    p_reference: cleanRef,
+    p_amount_cop: amountCopExacto,
+    p_status: normalizedStatus,
+    p_wompi_tx_id: txIdWompi,
+    p_payment_method_type: String(effectiveAttempt.payment_method_type || 'CARD').toUpperCase(),
+    p_purpose: resolvedPurpose,
+    p_method_label: metodoDetalle,
   }).catch(() => null);
 
+  // ===========================================================================
+  // ESTADOS NO APROBADOS (PENDING, DECLINED, ERROR, VOIDED) -> NUNCA ACREDITAR SALDO
+  // ===========================================================================
   if (normalizedStatus !== 'APPROVED') {
+    if (!rpcConciliacion && normalizedStatus !== 'PENDING') {
+      // Solo actualizar si la fila ya existe; evitar disparar triggers legados en PENDING
+      await SupabaseRepository.patch(
+        'payment_attempts',
+        `reference=eq.${encodeURIComponent(cleanRef)}`,
+        {
+          status: normalizedStatus,
+          ...(txIdWompi ? { wompi_transaction_id: txIdWompi } : {}),
+          webhook_verified: true,
+          updated_at: new Date().toISOString(),
+        }
+      ).catch(() => {});
+    }
+
+    const { saldoDisponibleCop: saldoActualReal } =
+      await obtenerSaldoRealProfesionalDesdeSupabase(proId);
+    sessionStore.wallet.saldo_disponible_cop = saldoActualReal;
+
     const txNoAcreditada = {
       id: cleanRef,
       tipo: 'recarga',
-      monto_cop: attempt.amount_cop,
+      monto_cop: amountCopExacto,
       signo: 1,
-      saldo_anterior_cop: sessionStore.wallet.saldo_disponible_cop,
-      saldo_posterior_cop: sessionStore.wallet.saldo_disponible_cop,
+      saldo_anterior_cop: saldoActualReal,
+      saldo_posterior_cop: saldoActualReal,
       estado: normalizedStatus === 'PENDING' ? 'PENDING' : 'REJECTED',
       referencia: cleanRef,
-      payment_method_type: attempt.payment_method_type || 'CARD',
-      codigo_reserva: attempt.booking_code || null,
+      wompi_transaction_id: txIdWompi,
+      payment_method_type: effectiveAttempt.payment_method_type || 'CARD',
+      codigo_reserva: effectiveAttempt.booking_code || null,
       metodo_pago: `Wompi Sandbox • ${metodoDetalle}`,
       descripcion:
         normalizedStatus === 'PENDING'
-          ? `Transacción en estado PENDING (${metodoDetalle} • ${cleanRef})`
-          : `Transacción ${normalizedStatus} en Wompi Sandbox (${metodoDetalle} • ${cleanRef})`,
+          ? `Transacción en verificación PENDING (${metodoDetalle} • ${cleanRef})`
+          : `Transacción ${normalizedStatus} en Wompi (${metodoDetalle} • ${cleanRef})`,
       creado_en: new Date().toLocaleString('es-CO', {
         dateStyle: 'short',
         timeStyle: 'short',
@@ -815,16 +1056,19 @@ export async function procesarConfirmacionWebhookWompiSandbox({
     };
 
     if (!esPagoServicio && normalizedStatus !== 'PENDING') {
-      sessionStore.wallet.transacciones.unshift(txNoAcreditada);
+      sessionStore.wallet.transacciones = [
+        txNoAcreditada,
+        ...(sessionStore.wallet.transacciones || []).filter((t) => t.referencia !== cleanRef),
+      ];
       await agregarNotificacionTiempoReal('profesional', {
         usuario_id: proId,
         titulo:
           normalizedStatus === 'ERROR'
-            ? 'Error en transacción Wompi Sandbox'
-            : 'Recarga rechazada en Wompi Sandbox',
+            ? 'Error en transacción Wompi'
+            : 'Recarga rechazada por Wompi',
         mensaje: `La transacción ${cleanRef} por ${formatCOP(
-          attempt.amount_cop
-        )} COP (${metodoDetalle}) finalizó con estado ${normalizedStatus}. Tu saldo no sufrió cambios.`,
+          amountCopExacto
+        )} COP (${metodoDetalle}) finalizó con estado ${normalizedStatus}. No se acreditó saldo a tu billetera.`,
         tipo: 'PRO_RECHARGE_REJECTED',
         registrarEnChat: false,
       });
@@ -837,56 +1081,167 @@ export async function procesarConfirmacionWebhookWompiSandbox({
       status: normalizedStatus,
       reference: cleanRef,
       wompi_transaction_id: txIdWompi,
-      amount_cop: attempt.amount_cop,
-      payment_method_type: attempt.payment_method_type || 'CARD',
+      amount_cop: amountCopExacto,
+      payment_method_type: effectiveAttempt.payment_method_type || 'CARD',
       method_label: metodoDetalle,
       status_message:
         statusMessage ||
-        `La transacción finalizó con estado ${normalizedStatus}. No se acreditó saldo.`,
-      saldo_disponible_cop: sessionStore.wallet.saldo_disponible_cop,
+        `La transacción permanece en estado ${normalizedStatus}. Tu saldo disponible no fue modificado.`,
+      saldo_disponible_cop: saldoActualReal,
       movimiento: txNoAcreditada,
     };
   }
 
+  // ===========================================================================
+  // ESTADO APPROVED VERIFICADO
+  // ===========================================================================
   processedWebhookRefs.add(cleanRef);
 
-  // CRÍTICO (Módulo 1): Cuando se trata de un pago de servicio con tarjeta por parte del cliente,
-  // NO acreditar el total bruto del cliente (105%) en la billetera del profesional.
-  // La acreditación del monto neto exacto (90% del precio base) se realiza de forma única
-  // en `pagarServicioConTarjetaWompi`, evitando doble suma y acreditación de comisiones/tasas.
+  // Si es pago de servicio del cliente, NO acreditar el 105% bruto como recarga
   if (esPagoServicio) {
     return {
       exito: true,
-      idempotente: false,
+      idempotente: Boolean(rpcConciliacion?.idempotente),
       acreditado: false,
       purpose: 'SERVICE_PAYMENT',
       status: 'APPROVED',
       reference: cleanRef,
       wompi_transaction_id: txIdWompi,
-      amount_cop: attempt.amount_cop,
-      payment_method_type: attempt.payment_method_type || 'CARD',
+      amount_cop: amountCopExacto,
+      payment_method_type: effectiveAttempt.payment_method_type || 'CARD',
       method_label: metodoDetalle,
       status_message:
-        statusMessage ||
-        'Pago de servicio aprobado en Wompi Sandbox y verificado correctamente.',
+        statusMessage || 'Pago de servicio aprobado en Wompi y verificado correctamente.',
     };
   }
 
-  const { saldoDisponibleCop: saldoRealAntes } =
-    await obtenerSaldoRealProfesionalDesdeSupabase(proId);
-  const saldoAnterior = Math.max(
-    Number(sessionStore.wallet.saldo_disponible_cop) || 0,
-    saldoRealAntes
-  );
-  const nuevoSaldo =
-    backendWebhook?.saldo_disponible_cop ?? saldoAnterior + Number(attempt.amount_cop);
+  let saldoAnterior = 0;
+  let nuevoSaldo = 0;
+  let yaAcreditadaEnBd = false;
+
+  if (rpcConciliacion && rpcConciliacion.saldo_disponible_cop !== undefined) {
+    saldoAnterior = Number(rpcConciliacion.saldo_anterior_cop) || 0;
+    nuevoSaldo = Number(rpcConciliacion.saldo_disponible_cop) || 0;
+    yaAcreditadaEnBd = true;
+    if (rpcConciliacion.idempotente) {
+      sessionStore.wallet.saldo_disponible_cop = nuevoSaldo;
+      return {
+        exito: true,
+        idempotente: true,
+        acreditado: false,
+        status: 'APPROVED',
+        reference: cleanRef,
+        wompi_transaction_id: txIdWompi,
+        method_label: metodoDetalle,
+        saldo_disponible_cop: nuevoSaldo,
+        status_message: 'Esta recarga ya había sido acreditada previamente (idempotencia en BD).',
+      };
+    }
+  } else {
+    // Respaldo seguro con verificación de idempotency_key en transacciones_billetera antes de sumar
+    const idempKey = `wompi-tx-${cleanRef}`;
+    const existingTxs = await SupabaseRepository.select(
+      'transacciones_billetera',
+      `idempotency_key=eq.${encodeURIComponent(idempKey)}&select=id,saldo_posterior_cop&limit=1`
+    ).catch(() => []);
+
+    const { walletProId, saldoDisponibleCop: saldoRealAntes, walletRow } =
+      await obtenerSaldoRealProfesionalDesdeSupabase(proId);
+
+    if (Array.isArray(existingTxs) && existingTxs.length > 0) {
+      sessionStore.wallet.saldo_disponible_cop = saldoRealAntes;
+      return {
+        exito: true,
+        idempotente: true,
+        acreditado: false,
+        status: 'APPROVED',
+        reference: cleanRef,
+        wompi_transaction_id: txIdWompi,
+        method_label: metodoDetalle,
+        saldo_disponible_cop: saldoRealAntes,
+        status_message: 'Esta recarga ya había sido acreditada en la base de datos.',
+      };
+    }
+
+    saldoAnterior = saldoRealAntes;
+    nuevoSaldo = saldoAnterior + amountCopExacto;
+    const targetWalletId = walletProId || proId;
+
+    await SupabaseRepository.insert(
+      'payment_attempts',
+      {
+        professional_id: Number(targetWalletId),
+        reference: cleanRef,
+        idempotency_key: `idemp-${cleanRef}`,
+        provider: 'WOMPI_SANDBOX',
+        amount_cop: amountCopExacto,
+        amount_in_cents: amountCopExacto * 100,
+        currency: 'COP',
+        integrity_signature:
+          effectiveAttempt.signature_integrity ||
+          generarFirmaIntegridadWompi(cleanRef, amountCopExacto * 100, 'COP'),
+        ...(txIdWompi ? { wompi_transaction_id: txIdWompi } : {}),
+        payment_method_type: String(effectiveAttempt.payment_method_type || 'CARD').toUpperCase(),
+        status: 'APPROVED',
+        webhook_verified: true,
+        updated_at: new Date().toISOString(),
+      },
+      'reference'
+    ).catch(() => {});
+
+    // Verificar si el trigger de BD ya acreditó automáticamente al insertar payment_attempts
+    const postTriggerCheck = await SupabaseRepository.select(
+      'transacciones_billetera',
+      `idempotency_key=eq.${encodeURIComponent(idempKey)}&select=id,saldo_posterior_cop&limit=1`
+    ).catch(() => []);
+
+    if (Array.isArray(postTriggerCheck) && postTriggerCheck.length > 0) {
+      nuevoSaldo = Number(postTriggerCheck[0].saldo_posterior_cop) || nuevoSaldo;
+      yaAcreditadaEnBd = true;
+    } else {
+      const nuevoTotalRecargado =
+        (Number(walletRow?.total_recargado_cop) || 0) + amountCopExacto;
+      await SupabaseRepository.insert(
+        'billetera_profesional',
+        {
+          profesional_id: Number(targetWalletId),
+          saldo_disponible_cop: nuevoSaldo,
+          total_recargado_cop: nuevoTotalRecargado,
+          total_comisiones_pagadas_cop: Number(walletRow?.total_comisiones_pagadas_cop) || 0,
+          recarga_minima_cop: 10000,
+          updated_at: new Date().toISOString(),
+        },
+        'profesional_id'
+      ).catch(() => {});
+
+      await SupabaseRepository.insert(
+        'transacciones_billetera',
+        {
+          profesional_id: Number(targetWalletId),
+          tipo: 'recarga',
+          monto_cop: amountCopExacto,
+          signo: 1,
+          saldo_anterior_cop: saldoAnterior,
+          saldo_posterior_cop: nuevoSaldo,
+          metodo_pago: 'WOMPI_SANDBOX',
+          referencia: cleanRef,
+          idempotency_key: idempKey,
+          estado: 'APPROVED',
+          descripcion: `Recarga aprobada en Wompi (${metodoDetalle}) por ${formatCOP(
+            amountCopExacto
+          )} COP`,
+        },
+        'idempotency_key'
+      ).catch(() => {});
+      yaAcreditadaEnBd = true;
+    }
+  }
 
   sessionStore.wallet.saldo_disponible_cop = nuevoSaldo;
   sessionStore.wallet.total_recargado_cop =
-    (Number(sessionStore.wallet.total_recargado_cop) || 0) + Number(attempt.amount_cop);
+    (Number(sessionStore.wallet.total_recargado_cop) || 0) + amountCopExacto;
   sessionStore.wallet.estado_billetera = nuevoSaldo >= 10000 ? 'ACTIVE' : 'LOW_BALANCE';
-  sessionStore.proUser.activo_por_saldo = nuevoSaldo >= 5000;
-  sessionStore.proUser.disponible = true;
+  sessionStore.proUser.activo_por_saldo = true;
 
   if (!sessionStore.saldosPorProfesional) {
     sessionStore.saldosPorProfesional = {};
@@ -896,18 +1251,18 @@ export async function procesarConfirmacionWebhookWompiSandbox({
   const nuevaTx = {
     id: cleanRef,
     tipo: 'recarga',
-    monto_cop: attempt.amount_cop,
+    monto_cop: amountCopExacto,
     signo: 1,
     saldo_anterior_cop: saldoAnterior,
     saldo_posterior_cop: nuevoSaldo,
     estado: 'APPROVED',
     referencia: cleanRef,
     wompi_transaction_id: txIdWompi,
-    payment_method_type: attempt.payment_method_type || 'CARD',
+    payment_method_type: effectiveAttempt.payment_method_type || 'CARD',
     codigo_reserva: null,
     metodo_pago: `Wompi Sandbox • ${metodoDetalle}`,
-    descripcion: `Recarga aprobada en Wompi Sandbox (${metodoDetalle}) por ${formatCOP(
-      attempt.amount_cop
+    descripcion: `Recarga aprobada en Wompi (${metodoDetalle}) por ${formatCOP(
+      amountCopExacto
     )} COP`,
     creado_en: new Date().toLocaleString('es-CO', {
       dateStyle: 'short',
@@ -917,50 +1272,20 @@ export async function procesarConfirmacionWebhookWompiSandbox({
 
   sessionStore.wallet.transacciones = [
     nuevaTx,
-    ...sessionStore.wallet.transacciones.filter((t) => t.referencia !== cleanRef),
+    ...(sessionStore.wallet.transacciones || []).filter((t) => t.referencia !== cleanRef),
   ];
 
-  try {
-    await SupabaseRepository.insert(
-      'billetera_profesional',
-      {
-        profesional_id: Number(proId) || 2,
-        saldo_disponible_cop: nuevoSaldo,
-        total_recargado_cop: sessionStore.wallet.total_recargado_cop,
-        total_comisiones_pagadas_cop: sessionStore.wallet.total_comisiones_pagadas_cop || 0,
-        recarga_minima_cop: 10000,
-        updated_at: new Date().toISOString(),
-      },
-      'profesional_id'
-    );
-    await SupabaseRepository.insert(
-      'transacciones_billetera',
-      {
-        profesional_id: Number(proId) || 2,
-        tipo: 'recarga',
-        monto_cop: attempt.amount_cop,
-        signo: 1,
-        saldo_anterior_cop: saldoAnterior,
-        saldo_posterior_cop: nuevoSaldo,
-        metodo_pago: 'WOMPI_SANDBOX',
-        referencia: cleanRef,
-        idempotency_key: `wompi-tx-${cleanRef}`,
-        estado: 'APPROVED',
-        descripcion: nuevaTx.descripcion,
-      },
-      'idempotency_key'
-    );
-  } catch (_e) {}
-
-  await agregarNotificacionTiempoReal('profesional', {
-    usuario_id: proId,
-    titulo: 'Recarga aprobada',
-    mensaje: `Wompi Sandbox confirmó tu recarga de ${formatCOP(
-      attempt.amount_cop
-    )} COP (${metodoDetalle} • Ref: ${cleanRef}). Nuevo saldo: ${formatCOP(nuevoSaldo)} COP.`,
-    tipo: 'PRO_RECHARGE_APPROVED',
-    registrarEnChat: false,
-  });
+  if (yaAcreditadaEnBd) {
+    await agregarNotificacionTiempoReal('profesional', {
+      usuario_id: proId,
+      titulo: 'Recarga aprobada',
+      mensaje: `Wompi confirmó tu recarga de ${formatCOP(
+        amountCopExacto
+      )} COP (${metodoDetalle} • Ref: ${cleanRef}). Nuevo saldo: ${formatCOP(nuevoSaldo)} COP.`,
+      tipo: 'PRO_RECHARGE_APPROVED',
+      registrarEnChat: false,
+    });
+  }
 
   return {
     exito: true,
@@ -969,13 +1294,13 @@ export async function procesarConfirmacionWebhookWompiSandbox({
     status: 'APPROVED',
     reference: cleanRef,
     wompi_transaction_id: txIdWompi,
-    amount_cop: attempt.amount_cop,
-    monto_acreditado_cop: attempt.amount_cop,
-    payment_method_type: attempt.payment_method_type || 'CARD',
+    amount_cop: amountCopExacto,
+    monto_acreditado_cop: amountCopExacto,
+    payment_method_type: effectiveAttempt.payment_method_type || 'CARD',
     method_label: metodoDetalle,
     status_message:
       statusMessage ||
-      'Transacción aprobada en Wompi Sandbox y verificada criptográficamente por el Webhook.',
+      'Transacción aprobada en Wompi y verificada antes de acreditar el saldo.',
     saldo_anterior_cop: saldoAnterior,
     saldo_disponible_cop: nuevoSaldo,
     movimiento: nuevaTx,
@@ -988,39 +1313,115 @@ export async function ejecutarPagoConDatosPruebaWompiSandbox({
   paymentDetails,
   purpose = null,
 }) {
-  const attempt = wompiAttemptsLocalCache.get(reference) || {
-    reference,
-    amount_cop: 20000,
-    amount_in_cents: 2000000,
+  const cleanRef = String(reference || '').trim();
+  const attempt = wompiAttemptsLocalCache.get(cleanRef);
+  const proId = resolveAuthenticatedProId(attempt?.professional_id);
+  if (!proId) {
+    throw new Error('Sesión de usuario inválida para procesar el pago con Wompi.');
+  }
+
+  const effectiveAttempt = attempt || {
+    reference: cleanRef,
+    professional_id: proId,
+    amount_cop: 10000,
+    amount_in_cents: 1000000,
     payment_method_type: paymentMethodType,
-    purpose: purpose || (String(reference || '').startsWith('BF-SRV-') ? 'SERVICE_PAYMENT' : 'WALLET_RECHARGE'),
+    purpose:
+      purpose ||
+      (cleanRef.startsWith('BF-SRV-') ? 'SERVICE_PAYMENT' : 'WALLET_RECHARGE'),
   };
-  attempt.payment_method_type = String(paymentMethodType || 'CARD').toUpperCase();
-  if (purpose) attempt.purpose = String(purpose).toUpperCase();
-  wompiAttemptsLocalCache.set(reference, attempt);
+  effectiveAttempt.payment_method_type = String(paymentMethodType || 'CARD').toUpperCase();
+  if (purpose) effectiveAttempt.purpose = String(purpose).toUpperCase();
+  wompiAttemptsLocalCache.set(cleanRef, effectiveAttempt);
 
-  const remoteTx = await registrarEnWompiSandboxConLlavePublica({
-    attempt,
-    paymentMethodType,
-    paymentDetails,
-  });
+  // Bloqueo anti-duplicado: impedir que dos llamadas simultáneas envíen la misma referencia a Wompi
+  if (inFlightWompiExecutions.has(cleanRef)) {
+    return await inFlightWompiExecutions.get(cleanRef);
+  }
 
-  const evaluation = evaluarParametrosWompiSandbox(paymentMethodType, paymentDetails);
-  const finalStatus =
-    remoteTx?.status && remoteTx.status !== 'PENDING'
-      ? remoteTx.status
-      : evaluation.status;
-  const wompiTxId =
-    remoteTx?.id || `11004-${Date.now()}-${Math.floor(10000 + Math.random() * 89999)}`;
+  const executionPromise = (async () => {
+    // 1. Ejecutar en el backend con timeout amplio (20s) para que no aborte antes de que Wompi responda
+    let backendError = null;
+    const backendExec = await callBackendApi(
+      `/wallet/${proId}/wompi/process-sandbox-payment`,
+      'POST',
+      {
+        reference: cleanRef,
+        amount_cop: effectiveAttempt.amount_cop,
+        payment_method_type: effectiveAttempt.payment_method_type,
+        payment_details: paymentDetails,
+        customer_email:
+          paymentDetails?.customer_email ||
+          sessionStore.clientUser?.correo ||
+          sessionStore.proUser?.correo ||
+          'cliente@beautyflash.co',
+        purpose: effectiveAttempt.purpose,
+        booking_code: effectiveAttempt.booking_code || null,
+        net_professional_cop: effectiveAttempt.net_professional_cop || null,
+      },
+      { timeoutMs: 20000, strict: true }
+    ).catch((err) => {
+      backendError = err;
+      return null;
+    });
 
-  return await procesarConfirmacionWebhookWompiSandbox({
-    reference,
-    status: finalStatus,
-    metodoDetalle: evaluation.method_label,
-    statusMessage: evaluation.status_message,
-    wompiTransactionId: wompiTxId,
-    purpose: attempt.purpose,
-  });
+    if (backendExec?.exito && backendExec.status) {
+      if (backendExec.status === 'APPROVED' && effectiveAttempt.purpose !== 'SERVICE_PAYMENT') {
+        processedWebhookRefs.add(cleanRef);
+      }
+      await sincronizarBilleteraDesdeSupabase(proId).catch(() => {});
+      return backendExec;
+    }
+
+    // Si el backend respondió un error HTTP real o se agotó el timeout (AbortError),
+    // NUNCA reenviar desde el frontend (eso era lo que duplicaba la transacción con la misma referencia en Wompi).
+    if (backendError?.isHttpError) {
+      throw backendError;
+    }
+    if (backendError && /tardó demasiado|AbortError|timeout/i.test(String(backendError.message || ''))) {
+      throw new Error(
+        'El servidor está procesando tu pago en Wompi. Espera unos segundos y verifica el estado antes de reintentar para evitar un cobro duplicado.'
+      );
+    }
+
+    // 2. Solo si el backend local no está disponible (error de red inmediato), usar API directa de Wompi Sandbox
+    const remoteRes = await registrarEnWompiSandboxConLlavePublica({
+      attempt: effectiveAttempt,
+      paymentMethodType,
+      paymentDetails,
+    });
+
+    if (!remoteRes?.ok || !remoteRes?.tx?.id) {
+      throw new Error(
+        remoteRes?.error ||
+          'No fue posible registrar la transacción en Wompi Sandbox. Verifica tu conexión, EXPO_PUBLIC_API_URL y las credenciales de Wompi.'
+      );
+    }
+
+    const remoteTx = remoteRes.tx;
+    const evaluation = evaluarParametrosWompiSandbox(paymentMethodType, paymentDetails);
+    const finalStatus = String(remoteTx.status || 'PENDING').toUpperCase();
+    const wompiTxId = remoteTx.id;
+    const finalMessage =
+      remoteTx.status_message ||
+      `Transacción verificada en Wompi Sandbox (${wompiTxId}) con estado ${finalStatus}.`;
+
+    return await procesarConfirmacionWebhookWompiSandbox({
+      reference: cleanRef,
+      status: finalStatus,
+      metodoDetalle: evaluation.method_label,
+      statusMessage: finalMessage,
+      wompiTransactionId: wompiTxId,
+      purpose: effectiveAttempt.purpose,
+    });
+  })();
+
+  inFlightWompiExecutions.set(cleanRef, executionPromise);
+  try {
+    return await executionPromise;
+  } finally {
+    inFlightWompiExecutions.delete(cleanRef);
+  }
 }
 
 export async function solicitarAnulacionAdministrativaRecargaWompi({
@@ -1033,11 +1434,10 @@ export async function solicitarAnulacionAdministrativaRecargaWompi({
     throw new Error('La referencia de la recarga es obligatoria.');
   }
 
-  const proId =
-    sessionStore.proUser?.usuario_id ||
-    sessionStore.proUser?.id ||
-    sessionStore.userId ||
-    2;
+  const proId = resolveAuthenticatedProId();
+  if (!proId) {
+    throw new Error('Debes iniciar sesión como profesional para solicitar la anulación.');
+  }
 
   const attempt = wompiAttemptsLocalCache.get(cleanRef);
   const effectiveMethod = String(
@@ -1101,11 +1501,10 @@ export async function confirmarWebhookAnulacionVoidedWompi({
     };
   }
 
-  const proId =
-    sessionStore.proUser?.usuario_id ||
-    sessionStore.proUser?.id ||
-    sessionStore.userId ||
-    2;
+  const proId = resolveAuthenticatedProId();
+  if (!proId) {
+    throw new Error('Debes iniciar sesión como profesional para solicitar la anulación.');
+  }
 
   const { walletProId, saldoDisponibleCop: saldoRealDb } =
     await obtenerSaldoRealProfesionalDesdeSupabase(proId);
@@ -1122,20 +1521,9 @@ export async function confirmarWebhookAnulacionVoidedWompi({
       20000
   );
 
-  await callBackendApi('/webhooks/wompi', 'POST', {
-    event: 'transaction.updated',
-    timestamp: Math.floor(Date.now() / 1000),
-    signature: { checksum: 'SANDBOX_AUTO_SIGN' },
-    data: {
-      transaction: {
-        id: wompiTransactionId || attempt?.wompi_transaction_id || `11004-void-${Date.now()}`,
-        reference: cleanRef,
-        amount_in_cents: originalAmount * 100,
-        currency: 'COP',
-        status: 'VOIDED',
-        payment_method_type: 'CARD',
-      },
-    },
+  await callBackendApi(`/wallet/${proId}/wompi/confirm-void`, 'POST', {
+    reference: cleanRef,
+    wompi_transaction_id: wompiTransactionId || attempt?.wompi_transaction_id || null,
   }).catch(() => null);
 
   processedVoidWebhookRefs.add(cleanRef);
@@ -1220,7 +1608,7 @@ export async function confirmarWebhookAnulacionVoidedWompi({
     await SupabaseRepository.insert(
       'billetera_profesional',
       {
-        profesional_id: Number(walletProId) || 2,
+        profesional_id: Number(walletProId || proId),
         saldo_disponible_cop: nuevoSaldo,
         total_recargado_cop: sessionStore.wallet.total_recargado_cop || 0,
         total_comisiones_pagadas_cop: sessionStore.wallet.total_comisiones_pagadas_cop || 0,
@@ -1232,8 +1620,8 @@ export async function confirmarWebhookAnulacionVoidedWompi({
     await SupabaseRepository.insert(
       'transacciones_billetera',
       {
-        profesional_id: Number(walletProId) || 2,
-        tipo: 'reembolso_comision',
+        profesional_id: Number(walletProId || proId),
+        tipo: 'reversion_anulacion_recarga',
         monto_cop: Math.max(1, montoRetiradoBilletera),
         signo: -1,
         saldo_anterior_cop: saldoAnterior,
@@ -1410,7 +1798,7 @@ export async function ejecutarCobroComisionEtapa({
     await SupabaseRepository.insert(
       'billetera_profesional',
       {
-        profesional_id: Number(walletProId) || 2,
+        profesional_id: Number(walletProId || profesionalId),
         saldo_disponible_cop: nuevoSaldo,
         total_recargado_cop:
           Number(walletRow?.total_recargado_cop ?? sessionStore.wallet.total_recargado_cop) || 0,
@@ -1425,7 +1813,7 @@ export async function ejecutarCobroComisionEtapa({
     await SupabaseRepository.insert(
       'transacciones_billetera',
       {
-        profesional_id: Number(walletProId) || 2,
+        profesional_id: Number(walletProId || profesionalId),
         codigo_reserva: codigoReserva,
         tipo: txComision.tipo,
         monto_cop: montoEtapa,
@@ -1537,7 +1925,7 @@ export async function ejecutarCobroComisionLocalFisico({
     await SupabaseRepository.insert(
       'billetera_profesional',
       {
-        profesional_id: Number(walletProId) || Number(profesionalId) || 2,
+        profesional_id: Number(walletProId || profesionalId),
         saldo_disponible_cop: nuevoSaldo,
         total_comisiones_pagadas_cop: sessionStore.wallet.total_comisiones_pagadas_cop,
         updated_at: new Date().toISOString(),
@@ -1547,7 +1935,7 @@ export async function ejecutarCobroComisionLocalFisico({
     await SupabaseRepository.insert(
       'transacciones_billetera',
       {
-        profesional_id: Number(walletProId) || Number(profesionalId) || 2,
+        profesional_id: Number(walletProId || profesionalId),
         codigo_reserva: codigoReserva,
         tipo: 'comision_etapa1_3pct',
         monto_cop: comisionCop,
@@ -1650,7 +2038,7 @@ export async function reembolsarComisionLocalFisicoPorCancelacion({
     await SupabaseRepository.insert(
       'billetera_profesional',
       {
-        profesional_id: Number(walletProId) || Number(profesionalId) || 2,
+        profesional_id: Number(walletProId || profesionalId),
         saldo_disponible_cop: nuevoSaldo,
         updated_at: new Date().toISOString(),
       },
@@ -1659,7 +2047,7 @@ export async function reembolsarComisionLocalFisicoPorCancelacion({
     await SupabaseRepository.insert(
       'transacciones_billetera',
       {
-        profesional_id: Number(walletProId) || Number(profesionalId) || 2,
+        profesional_id: Number(walletProId || profesionalId),
         codigo_reserva: codigoReserva,
         tipo: 'reembolso_comision',
         monto_cop: montoReembolso,

@@ -11,6 +11,10 @@ const { db, supabaseRest, supabaseAuthRequest } = require('../config/supabaseCli
 const { ROLES, formatCOP } = require('../config/constants');
 const { generarTokenSesion } = require('../middlewares/auth.middleware');
 const { enviarCodigoOTP } = require('../services/sms.service');
+const {
+  validarKycAntesDeRegistro,
+  vincularUsuarioAVerificacionKyc,
+} = require('../modules/kyc/kycVerification.service');
 
 function hashPassword(password) {
   return crypto.createHash('sha256').update(String(password || 'BeautyFlash2026*')).digest('hex');
@@ -64,6 +68,13 @@ async function registrarCliente(body) {
     err.statusCode = 400;
     throw err;
   }
+
+  // Validación obligatoria KYC en servidor antes de crear el cliente (impide bypass de frontend)
+  const kycVerificationId = body?.kyc_verification_id || body?.verificacion_id || null;
+  const kycGate = validarKycAntesDeRegistro({
+    verificacionId: kycVerificationId,
+    rolEsperado: ROLES.CLIENTE,
+  });
 
   const pwdHash = hashPassword(password);
   let usuarioGuardado = null;
@@ -145,6 +156,8 @@ async function registrarCliente(body) {
   db.usuarios.push(usuarioGuardado);
 
   const perfilNormalizado = normalizarUsuario(usuarioGuardado, {
+    estado_identidad: kycGate.estado_identidad,
+    kyc_verification_id: kycVerificationId,
     direccion_principal,
     perfil_cliente: {
       usuario_id: usuarioGuardado.id,
@@ -153,6 +166,14 @@ async function registrarCliente(body) {
       longitud_actual: Number(longitud),
     },
   });
+
+  if (kycVerificationId && usuarioGuardado?.id) {
+    await vincularUsuarioAVerificacionKyc({
+      verificacionId: kycVerificationId,
+      usuarioId: usuarioGuardado.id,
+      authUserId: usuarioGuardado.auth_user_id || null,
+    }).catch(() => {});
+  }
 
   const otpInfo = await enviarCodigoOTP(telefonoFinal);
   const token = generarTokenSesion(perfilNormalizado);
@@ -203,6 +224,13 @@ async function registrarProfesional(body) {
     err.statusCode = 400;
     throw err;
   }
+
+  // Validación obligatoria KYC en servidor antes de crear el profesional (impide bypass de frontend)
+  const kycVerificationId = body?.kyc_verification_id || body?.verificacion_id || null;
+  const kycGate = validarKycAntesDeRegistro({
+    verificacionId: kycVerificationId,
+    rolEsperado: ROLES.PROFESIONAL,
+  });
 
   const pwdHash = hashPassword(password);
   let usuarioGuardado = null;
@@ -265,20 +293,25 @@ async function registrarProfesional(body) {
         },
       });
 
-      // 4. Si existe la tabla public.billetera_profesional, crear su billetera con saldo $0 COP (recarga mín. $10.000)
-      if (perfilProGuardado && perfilProGuardado.id) {
-        try {
+      // 4. Crear billetera inicial con saldo $0 COP exacto solo si no existe (sin sobrescribir saldos previos)
+      try {
+        const existingWallets = await supabaseRest('billetera_profesional', {
+          method: 'GET',
+          query: `profesional_id=eq.${usuarioGuardado.id}&select=id,saldo_disponible_cop&limit=1`,
+        }).catch(() => []);
+        if (!Array.isArray(existingWallets) || existingWallets.length === 0) {
           await supabaseRest('billetera_profesional', {
             method: 'POST',
-            single: true,
             body: {
-              profesional_id: perfilProGuardado.id,
+              profesional_id: usuarioGuardado.id,
               saldo_disponible_cop: 0,
+              total_recargado_cop: 0,
+              total_comisiones_pagadas_cop: 0,
               recarga_minima_cop: 10000,
             },
           });
-        } catch (_walletErr) {}
-      }
+        }
+      } catch (_walletErr) {}
     }
   } catch (dbErr) {
     console.error('[Supabase Insert Profesional Warning]:', dbErr.message);
@@ -335,9 +368,19 @@ async function registrarProfesional(body) {
   db.billeteras_profesional.push(nuevaBilletera);
 
   const perfilNormalizado = normalizarUsuario(usuarioGuardado, {
+    estado_identidad: kycGate.estado_identidad,
+    kyc_verification_id: kycVerificationId,
     perfil_profesional: nuevoPro,
     billetera: nuevaBilletera,
   });
+
+  if (kycVerificationId && usuarioGuardado?.id) {
+    await vincularUsuarioAVerificacionKyc({
+      verificacionId: kycVerificationId,
+      usuarioId: usuarioGuardado.id,
+      authUserId: usuarioGuardado.auth_user_id || null,
+    }).catch(() => {});
+  }
 
   const otpInfo = await enviarCodigoOTP(telefonoFinal);
   const token = generarTokenSesion(perfilNormalizado);
@@ -437,15 +480,34 @@ async function iniciarSesion(body) {
 
   if (usuarioEncontrado.rol === ROLES.PROFESIONAL && !perfilProfesional) {
     perfilProfesional =
-      db.profesionales.find((p) => String(p.usuario_id) === String(usuarioEncontrado.id)) ||
-      db.profesionales[0];
+      db.profesionales.find((p) => String(p.usuario_id) === String(usuarioEncontrado.id)) || null;
   }
 
   if (usuarioEncontrado.rol === ROLES.PROFESIONAL) {
-    billeteraPro =
-      db.billeteras_profesional.find(
-        (b) => String(b.profesional_id) === String(perfilProfesional?.id)
-      ) || db.billeteras_profesional[0];
+    try {
+      const walletsDb = await supabaseRest('billetera_profesional', {
+        method: 'GET',
+        query: `profesional_id=eq.${usuarioEncontrado.id}&select=*&limit=1`,
+      }).catch(() => []);
+      if (Array.isArray(walletsDb) && walletsDb.length > 0) {
+        billeteraPro = walletsDb[0];
+      }
+    } catch (_e) {}
+
+    if (!billeteraPro) {
+      billeteraPro =
+        db.billeteras_profesional.find(
+          (b) =>
+            String(b.profesional_id) === String(usuarioEncontrado.id) ||
+            (perfilProfesional?.id && String(b.profesional_id) === String(perfilProfesional.id))
+        ) || {
+          profesional_id: usuarioEncontrado.id,
+          saldo_disponible_cop: 0,
+          total_recargado_cop: 0,
+          total_comisiones_pagadas_cop: 0,
+          recarga_minima_cop: 10000,
+        };
+    }
   }
 
   const perfilCompleto = normalizarUsuario(usuarioEncontrado, {

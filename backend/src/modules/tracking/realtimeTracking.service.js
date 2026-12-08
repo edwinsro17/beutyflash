@@ -82,6 +82,22 @@ async function updateProfessionalLiveLocation(bookingCode, payload, requestingUs
     }
   }
 
+  // Bloquear inicio de ruta antes de la confirmación definitiva del cliente
+  if (
+    [
+      'pendiente_aceptacion_profesional',
+      'aceptada_por_profesional',
+      'pendiente_confirmacion_cliente',
+    ].includes(booking.estado)
+  ) {
+    const err = new Error(
+      'No puedes iniciar la ruta antes de que el cliente confirme definitivamente el servicio.'
+    );
+    err.statusCode = 400;
+    err.code = 'CLIENT_NOT_CONFIRMED';
+    throw err;
+  }
+
   const lat = Number(payload.latitude ?? payload.latitud);
   const lng = Number(payload.longitude ?? payload.longitud);
   const accuracy = Number(payload.accuracy ?? 12);
@@ -104,11 +120,12 @@ async function updateProfessionalLiveLocation(bookingCode, payload, requestingUs
     ? calculateDistanceMeters(prevTrack.latitude, prevTrack.longitude, lat, lng)
     : 999;
 
-  let routePoints = prevTrack?.route_points || generarPuntosRuta(lat, lng, destLat, destLng, 10);
-  let etaMinutes = calcularETAMinutos(distKm);
+  let routePoints = prevTrack?.route_points || [];
+  let etaMinutes = prevTrack?.eta_minutes ?? calcularETAMinutos(distKm);
+  let roadDistKm = distKm;
 
-  // Recalcular ruta recomendada cuando cambie significativamente la ubicación (> 30m)
-  if (movedMetersSinceLastRoute >= 30 || !prevTrack) {
+  // Recalcular ruta recomendada cuando cambie significativamente la ubicación (> 35m) o no exista ruta vial previa
+  if (movedMetersSinceLastRoute >= 35 || !prevTrack || routePoints.length < 2) {
     try {
       const routeInfo = await obtenerRutaDirections({
         origenLat: lat,
@@ -119,6 +136,9 @@ async function updateProfessionalLiveLocation(bookingCode, payload, requestingUs
       if (routeInfo?.puntos_polilinea?.length > 1) {
         routePoints = routeInfo.puntos_polilinea;
       }
+      if (routeInfo?.distancia_km != null) {
+        roadDistKm = routeInfo.distancia_km;
+      }
       if (routeInfo?.duracion_minutos) {
         etaMinutes = routeInfo.duracion_minutos;
       }
@@ -127,7 +147,7 @@ async function updateProfessionalLiveLocation(bookingCode, payload, requestingUs
 
   booking.latitud_profesional = lat;
   booking.longitud_profesional = lng;
-  booking.distancia_estimada_km = distKm;
+  booking.distancia_estimada_km = roadDistKm;
   booking.tiempo_estimado_minutos = distMeters <= 35 ? 0 : etaMinutes;
   if (booking.estado === 'confirmada_por_cliente') {
     booking.estado = 'en_camino';
@@ -224,6 +244,16 @@ async function confirmProfessionalArrival(bookingCode, payload = {}, requestingU
   const effectiveUserId = requestingUserId || payload.profesional_id || payload.professional_id;
   if (effectiveUserId) {
     assertAuthorizedForBookingTracking(booking, effectiveUserId);
+  }
+
+  // Bloquear confirmación de llegada si el profesional aún no ha iniciado la ruta
+  if (booking.estado !== 'en_camino' && !booking.llegada_confirmada) {
+    const err = new Error(
+      'Solo puedes confirmar la llegada al destino después de haber iniciado la ruta (estado en_camino).'
+    );
+    err.statusCode = 400;
+    err.code = 'INVALID_STATE_FOR_ARRIVAL';
+    throw err;
   }
 
   const currentTrack = activeTrackingStore.get(String(bookingCode));

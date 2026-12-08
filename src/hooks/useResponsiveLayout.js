@@ -32,7 +32,7 @@ export function useResponsiveLayout() {
   const promoCardSnap = promoCardWidth + 12;
 
   // Despeje inferior automático para que ningún contenido quede oculto bajo el Glass Bottom Navbar
-  const bottomNavPadding = 96 + Math.max(insets.bottom, 10);
+  const bottomNavPadding = 104 + Math.max(insets.bottom, 12);
 
   const safeScale = Math.min(fontScale || 1, 1.12);
   const rf = (size) => {

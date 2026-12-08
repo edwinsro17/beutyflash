@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   StyleSheet,
   Text,
@@ -6,34 +6,84 @@ import {
   TouchableOpacity,
   Image,
   ActivityIndicator,
+  Modal,
   StatusBar,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Feather } from '@expo/vector-icons';
 import {
   colors,
   sessionStore,
   formatCOP,
   ESTADOS_SOLICITUD_OFICIALES,
   obtenerSolicitudActiva,
+  confirmarDefinitivamentePorCliente,
+  iniciarRutaProfesional,
+  actualizarUbicacionProfesionalEnRuta,
   iniciarServicioConCronometro,
   confirmarLlegadaProfesionalAlDestino,
   cancelarSolicitudPorCliente,
   sincronizarEstadoDesdeSupabase,
+  iniciarSeguimientoGPSProfesional,
 } from '../theme/colors';
+import { subscribeBookingTrackingRealtime } from '../services/supabaseRealtime';
 import { useSupabaseSync } from '../hooks/useSupabaseSync';
 import { useResponsiveLayout } from '../hooks/useResponsiveLayout';
+import AppIcon from '../components/ui/AppIcon';
 import BeautyFlashMapView from '../components/map/BeautyFlashMapView';
 import BottomMenu from '../components/BottomMenu';
+
+function obtenerEtiquetaEstadoServicio(activa, { isPro = false, enZonaDestino = false } = {}) {
+  if (!activa) return 'Sin servicio activo';
+  if (activa.estado === ESTADOS_SOLICITUD_OFICIALES.PENDIENTE_ACEPTACION_PRO) {
+    return 'Pendiente de aceptación';
+  }
+  if (
+    activa.estado === ESTADOS_SOLICITUD_OFICIALES.ACEPTADA_POR_PRO ||
+    activa.estado === ESTADOS_SOLICITUD_OFICIALES.PENDIENTE_CONFIRMACION_CLIENTE
+  ) {
+    return 'Servicio aceptado';
+  }
+  if (activa.estado === ESTADOS_SOLICITUD_OFICIALES.CONFIRMADA_POR_CLIENTE) {
+    return 'Servicio confirmado';
+  }
+  if (activa.estado === ESTADOS_SOLICITUD_OFICIALES.EN_CAMINO) {
+    if (activa.llegada_confirmada) {
+      return isPro ? 'Llegada confirmada' : 'Profesional en el destino';
+    }
+    if (isPro && (enZonaDestino || activa.en_zona_destino)) {
+      return 'Llegaste al destino';
+    }
+    return isPro ? 'En camino al destino' : 'Profesional en camino';
+  }
+  if (activa.estado === ESTADOS_SOLICITUD_OFICIALES.EN_SERVICIO) {
+    return 'Servicio iniciado';
+  }
+  if (activa.estado === ESTADOS_SOLICITUD_OFICIALES.FINALIZADA) {
+    return 'Servicio finalizado';
+  }
+  return 'Seguimiento activo';
+}
 
 export default function BookingTrackingScreen({ navigation }) {
   const layout = useResponsiveLayout();
   const isPro = (sessionStore.activeRoleSession || sessionStore.selectedRole) === 'profesional';
+
   const [activa, setActiva] = useState(obtenerSolicitudActiva());
   const [cancelando, setCancelando] = useState(false);
+  const [procesandoAccion, setProcesandoAccion] = useState(false);
+  const [gpsSignalLost, setGpsSignalLost] = useState(false);
+  const [gpsPermissionDenied, setGpsPermissionDenied] = useState(false);
+  const [enZonaDestino, setEnZonaDestino] = useState(Boolean(activa?.en_zona_destino));
+  const [rutaResumen, setRutaResumen] = useState(null);
+  const [arrivalPromptVisible, setArrivalPromptVisible] = useState(false);
+  const arrivalShownForCodeRef = useRef(null);
 
   const refrescar = useCallback(() => {
-    setActiva(obtenerSolicitudActiva());
+    const actual = obtenerSolicitudActiva();
+    setActiva(actual ? { ...actual } : null);
+    if (actual?.en_zona_destino) {
+      setEnZonaDestino(true);
+    }
   }, []);
 
   useSupabaseSync(isPro ? 'profesional' : 'cliente', refrescar);
@@ -51,26 +101,201 @@ export default function BookingTrackingScreen({ navigation }) {
     }
   }, [activa, isPro, navigation]);
 
-  const buscandoProfesional =
+  // Suscripción Supabase Realtime en vivo (solicitudes_uber + booking_locations)
+  // Permite que el cliente vea el desplazamiento en tiempo real del profesional sin saltos ni retrasos
+  const codigoActivo = activa?.codigo_reserva || null;
+
+  useEffect(() => {
+    if (!codigoActivo) return undefined;
+
+    const unsubscribe = subscribeBookingTrackingRealtime(codigoActivo, ({ table, record }) => {
+      const actual = obtenerSolicitudActiva();
+      if (!actual || actual.codigo_reserva !== codigoActivo) return;
+
+      if (table === 'booking_locations' && record) {
+        const lat = Number(record.latitude);
+        const lng = Number(record.longitude);
+        if (Number.isFinite(lat) && Number.isFinite(lng)) {
+          actual.latitud_profesional = lat;
+          actual.longitud_profesional = lng;
+          setActiva({ ...actual });
+        }
+        return;
+      }
+
+      if (table === 'solicitudes_uber' && record) {
+        Object.assign(actual, {
+          ...(record.estado ? { estado: record.estado } : {}),
+          ...(record.latitud_profesional != null
+            ? { latitud_profesional: Number(record.latitud_profesional) }
+            : {}),
+          ...(record.longitud_profesional != null
+            ? { longitud_profesional: Number(record.longitud_profesional) }
+            : {}),
+          ...(record.distancia_estimada_km != null
+            ? { distancia_estimada_km: Number(record.distancia_estimada_km) }
+            : {}),
+          ...(record.tiempo_estimado_minutos != null
+            ? { tiempo_estimado_minutos: Number(record.tiempo_estimado_minutos) }
+            : {}),
+          ...(typeof record.llegada_confirmada === 'boolean'
+            ? { llegada_confirmada: record.llegada_confirmada }
+            : {}),
+          ...(record.arrived_at ? { arrived_at: record.arrived_at } : {}),
+          ...(record.instruccion_uber ? { instruccion_uber: record.instruccion_uber } : {}),
+        });
+        setActiva({ ...actual });
+      }
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, [codigoActivo]);
+
+  // Seguimiento GPS continuo en tiempo real SOLO para el profesional cuando está EN CAMINO a domicilio
+  const esDomicilioEnCaminoPro = Boolean(
+    isPro &&
+      activa &&
+      activa.modalidad === 'domicilio' &&
+      activa.estado === ESTADOS_SOLICITUD_OFICIALES.EN_CAMINO &&
+      !activa.llegada_confirmada
+  );
+
+  useEffect(() => {
+    if (!esDomicilioEnCaminoPro || !codigoActivo) {
+      setGpsSignalLost(false);
+      setGpsPermissionDenied(false);
+      return undefined;
+    }
+
+    let cancelled = false;
+    let stopWatcher = () => {};
+
+    iniciarSeguimientoGPSProfesional({
+      onLocation: async (coords) => {
+        if (cancelled) return;
+        setGpsPermissionDenied(false);
+        const res = await actualizarUbicacionProfesionalEnRuta({
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+          accuracy: coords.accuracy,
+          heading: coords.heading,
+          speed: coords.speed,
+        }).catch(() => null);
+
+        if (cancelled) return;
+        refrescar();
+        if (res?.enZonaDestino) {
+          setEnZonaDestino(true);
+          if (arrivalShownForCodeRef.current !== codigoActivo) {
+            arrivalShownForCodeRef.current = codigoActivo;
+            setArrivalPromptVisible(true);
+          }
+        }
+      },
+      onSignalLost: () => {
+        if (!cancelled) setGpsSignalLost(true);
+      },
+      onSignalRestored: () => {
+        if (!cancelled) setGpsSignalLost(false);
+      },
+    }).then((handle) => {
+      if (cancelled) {
+        handle?.stop?.();
+        return;
+      }
+      if (handle?.error === 'PERMISSION_DENIED') {
+        setGpsPermissionDenied(true);
+      }
+      stopWatcher = handle?.stop || (() => {});
+    });
+
+    return () => {
+      cancelled = true;
+      stopWatcher();
+    };
+  }, [esDomicilioEnCaminoPro, codigoActivo, refrescar]);
+
+  const esDomicilio = activa?.modalidad !== 'local';
+  const esperandoAceptacionPro =
     !isPro &&
     activa &&
     activa.estado === ESTADOS_SOLICITUD_OFICIALES.PENDIENTE_ACEPTACION_PRO;
+  const esperandoConfirmacionCliente =
+    activa &&
+    (activa.estado === ESTADOS_SOLICITUD_OFICIALES.ACEPTADA_POR_PRO ||
+      activa.estado === ESTADOS_SOLICITUD_OFICIALES.PENDIENTE_CONFIRMACION_CLIENTE);
+  const confirmadaPendienteSalida =
+    activa && activa.estado === ESTADOS_SOLICITUD_OFICIALES.CONFIRMADA_POR_CLIENTE;
+  const enCamino = activa && activa.estado === ESTADOS_SOLICITUD_OFICIALES.EN_CAMINO;
+  const llegoAlDestino = Boolean(esDomicilio && activa?.llegada_confirmada);
 
   const personaNombre = isPro
-    ? activa?.cliente_nombre || 'Cliente BeautyFlash'
-    : activa?.profesional_nombre || 'Especialista BeautyFlash';
+    ? activa?.cliente_nombre || 'Cliente'
+    : activa?.profesional_nombre || 'Profesional seleccionado';
   const personaFoto = isPro ? activa?.cliente_foto : activa?.profesional_foto;
   const direccion =
     activa?.direccion_servicio ||
     sessionStore.clientUser?.direccion_principal ||
-    'Tu ubicación actual';
-  const etaMin = activa?.tiempo_estimado_minutos ?? 12;
-  const distKm = activa?.distancia_estimada_km ?? 4.5;
+    'Ubicación del servicio';
 
-  const handleIniciar = async () => {
-    if (activa) {
+  const etaTexto = llegoAlDestino
+    ? 'En la ubicación del cliente'
+    : rutaResumen?.eta_disponible
+    ? `${rutaResumen.tiempo_texto} (${rutaResumen.distancia_texto})`
+    : activa?.tiempo_estimado_minutos != null && activa?.distancia_estimada_km != null
+    ? `${activa.tiempo_estimado_minutos} min (${activa.distancia_estimada_km} km)`
+    : `${activa?.fecha_programada || ''} • ${activa?.hora_programada || ''}`;
+
+  const handleConfirmarPorCliente = async () => {
+    if (procesandoAccion) return;
+    setProcesandoAccion(true);
+    try {
+      await confirmarDefinitivamentePorCliente();
+      refrescar();
+    } finally {
+      setProcesandoAccion(false);
+    }
+  };
+
+  const handleIniciarRuta = async () => {
+    if (!activa || procesandoAccion) return;
+    setProcesandoAccion(true);
+    try {
+      await iniciarRutaProfesional(activa);
+      refrescar();
+    } finally {
+      setProcesandoAccion(false);
+    }
+  };
+
+  const handleConfirmarLlegada = async (esRecuperacionGps = false) => {
+    if (!activa || procesandoAccion) return;
+    setProcesandoAccion(true);
+    try {
+      const res = await confirmarLlegadaProfesionalAlDestino({
+        confirmacionAdicional: Boolean(esRecuperacionGps),
+      });
+      if (res && !res.bloqueado) {
+        setArrivalPromptVisible(false);
+        setEnZonaDestino(true);
+      }
+      refrescar();
+    } finally {
+      setProcesandoAccion(false);
+    }
+  };
+
+  const handleIniciarServicio = async () => {
+    if (!activa || procesandoAccion) return;
+    setProcesandoAccion(true);
+    setArrivalPromptVisible(false);
+    try {
       await iniciarServicioConCronometro(activa);
       navigation.replace('ServiceInProgress', { codigo_reserva: activa.codigo_reserva });
+    } finally {
+      setProcesandoAccion(false);
     }
   };
 
@@ -84,12 +309,6 @@ export default function BookingTrackingScreen({ navigation }) {
     }
   };
 
-  const handleConfirmarLlegada = async () => {
-    if (!activa) return;
-    await confirmarLlegadaProfesionalAlDestino({ confirmacionAdicional: true });
-    refrescar();
-  };
-
   return (
     <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
       <StatusBar barStyle="dark-content" backgroundColor={colors.background} />
@@ -101,10 +320,12 @@ export default function BookingTrackingScreen({ navigation }) {
             longitude: activa?.longitud_servicio || sessionStore.clientUser?.longitud || -76.532,
           }}
           solicitud={activa}
+          gpsSignalLost={gpsSignalLost}
+          onRouteCalculated={setRutaResumen}
           fullScreen
         />
 
-        {/* Píldora blanca superior con dirección */}
+        {/* Píldora superior con dirección y estado */}
         <View
           style={[
             styles.topAddressPill,
@@ -112,14 +333,19 @@ export default function BookingTrackingScreen({ navigation }) {
           ]}
         >
           <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backIcon}>
-            <Feather name="arrow-left" size={20} color={colors.textDark} />
+            <AppIcon name="arrow-back-outline" size={20} color={colors.textDark} />
           </TouchableOpacity>
-          <Text style={styles.topAddressText} numberOfLines={1}>
-            {buscandoProfesional ? `Buscando cerca de: ${direccion}` : `Ruta a: ${direccion}`}
-          </Text>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.topStatusLabel} numberOfLines={1}>
+              {obtenerEtiquetaEstadoServicio(activa, { isPro, enZonaDestino })}
+            </Text>
+            <Text style={styles.topAddressText} numberOfLines={1}>
+              {direccion}
+            </Text>
+          </View>
         </View>
 
-        {/* Tarjeta flotante inferior elevada sobre el Glass BottomMenu */}
+        {/* Tarjeta flotante inferior sobre el BottomMenu */}
         <View
           style={[
             styles.bottomOverlay,
@@ -130,51 +356,69 @@ export default function BookingTrackingScreen({ navigation }) {
             },
           ]}
         >
-          {buscandoProfesional ? (
+          {esperandoAceptacionPro ? (
             <View style={styles.searchingCard}>
               <View style={styles.searchingTop}>
                 <View style={styles.radarCircle}>
                   <ActivityIndicator color="#FFFFFF" size="small" />
                 </View>
                 <View style={{ flex: 1, marginLeft: 12 }}>
-                  <Text style={styles.searchingTitle}>Buscando profesional cercano...</Text>
+                  <Text style={styles.searchingTitle} numberOfLines={1}>
+                    Solicitud enviada a {personaNombre}
+                  </Text>
                   <Text style={styles.searchingSub}>
-                    Notificamos a especialistas en tu zona. El primero en aceptar atenderá tu{' '}
-                    {activa?.servicio_nombre || 'servicio'}.
+                    Pendiente de aceptación para {activa?.servicio_nombre || 'tu servicio'} (
+                    {activa?.fecha_programada || 'Hoy'} • {activa?.hora_programada || 'Programada'}).
                   </Text>
                 </View>
               </View>
 
               <View style={styles.searchingMeta}>
                 <Text style={styles.searchingMetaText}>
-                  {activa?.modalidad === 'local' ? 'En salón' : 'A domicilio'} •{' '}
+                  {esDomicilio ? 'A domicilio' : 'En salón'} •{' '}
                   {formatCOP(activa?.precio_total_cop || 0)}
                 </Text>
-                <TouchableOpacity
-                  style={styles.cancelSearchBtn}
-                  onPress={handleCancelarBusqueda}
-                  disabled={cancelando}
-                >
-                  <Text style={styles.cancelSearchText}>
-                    {cancelando ? 'Cancelando...' : 'Cancelar'}
-                  </Text>
-                </TouchableOpacity>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                  <TouchableOpacity
+                    style={styles.cancelSearchBtn}
+                    onPress={() =>
+                      navigation.navigate('ChatScreen', { codigo_reserva: activa?.codigo_reserva })
+                    }
+                  >
+                    <Text style={styles.cancelSearchText}>Chat</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.cancelSearchBtn}
+                    onPress={handleCancelarBusqueda}
+                    disabled={cancelando}
+                  >
+                    <Text style={styles.cancelSearchText}>
+                      {cancelando ? 'Cancelando...' : 'Cancelar'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
               </View>
             </View>
           ) : (
-            <>
+            <View style={styles.panelWrap}>
               <View style={styles.personCard}>
                 {personaFoto ? (
                   <Image source={{ uri: personaFoto }} style={styles.avatar} />
                 ) : (
                   <View style={styles.avatarPlaceholder}>
-                    <Feather name="user" size={20} color={colors.textDark} />
+                    <AppIcon name="profile" size={19} color={colors.textDark} />
                   </View>
                 )}
                 <View style={{ flex: 1, marginHorizontal: 12 }}>
-                  <Text style={styles.personName}>{personaNombre}</Text>
-                  <Text style={styles.etaText}>
-                    Está a {etaMin} min ({distKm} km)
+                  <Text style={styles.personName} numberOfLines={1}>
+                    {personaNombre}
+                  </Text>
+                  <Text style={styles.etaText} numberOfLines={1}>
+                    {esperandoConfirmacionCliente
+                      ? isPro
+                        ? 'Aceptada • Esperando confirmación del cliente'
+                        : 'Aceptó tu solicitud • Confirma para continuar'
+                      : etaTexto}
                   </Text>
                 </View>
                 <TouchableOpacity
@@ -182,43 +426,161 @@ export default function BookingTrackingScreen({ navigation }) {
                   onPress={() =>
                     navigation.navigate('ChatScreen', { codigo_reserva: activa?.codigo_reserva })
                   }
+                  accessibilityLabel="Abrir chat"
                 >
-                  <Feather name="message-square" size={18} color={colors.textDark} />
+                  <AppIcon name="chat" size={18} color={colors.textDark} />
                 </TouchableOpacity>
               </View>
 
+              {/* PANEL DE ACCIONES DEL PROFESIONAL POR ESTADO */}
               {isPro && activa ? (
-                <View style={{ flexDirection: 'row', gap: 10, width: '100%', maxWidth: 520, marginTop: 10 }}>
-                  {!activa.llegada_confirmada ? (
+                <View style={styles.proActionsWrap}>
+                  {esperandoConfirmacionCliente ? (
+                    <View style={styles.infoWaitingPill}>
+                      <AppIcon name="clock" size={14} color={colors.bronze} />
+                      <Text style={styles.infoWaitingText}>
+                        Esperando confirmación final del cliente
+                      </Text>
+                    </View>
+                  ) : esDomicilio && confirmadaPendienteSalida ? (
                     <TouchableOpacity
-                      style={[styles.startBtn, { flex: 1, marginTop: 0, backgroundColor: colors.primary }]}
-                      onPress={handleConfirmarLlegada}
+                      style={[styles.actionBtnPrimary, { width: '100%' }]}
+                      onPress={handleIniciarRuta}
+                      disabled={procesandoAccion}
                     >
-                      <Text style={styles.startBtnText}>Llegué al punto</Text>
+                      {procesandoAccion ? (
+                        <ActivityIndicator color="#FFFFFF" size="small" />
+                      ) : (
+                        <>
+                          <AppIcon name="navigate" size={16} color="#FFFFFF" />
+                          <Text style={styles.actionBtnPrimaryText}>Iniciar ruta</Text>
+                        </>
+                      )}
+                    </TouchableOpacity>
+                  ) : esDomicilio && enCamino && !llegoAlDestino ? (
+                    enZonaDestino || activa?.en_zona_destino ? (
+                      <TouchableOpacity
+                        style={[styles.actionBtnPrimary, { width: '100%' }]}
+                        onPress={() => handleConfirmarLlegada(false)}
+                        disabled={procesandoAccion}
+                      >
+                        {procesandoAccion ? (
+                          <ActivityIndicator color="#FFFFFF" size="small" />
+                        ) : (
+                          <>
+                            <AppIcon name="location" size={16} color="#FFFFFF" />
+                            <Text style={styles.actionBtnPrimaryText}>Confirmar llegada</Text>
+                          </>
+                        )}
+                      </TouchableOpacity>
+                    ) : (
+                      <View style={{ width: '100%' }}>
+                        <View style={styles.infoEnRoutePill}>
+                          <AppIcon name="navigate" size={14} color={colors.accent} />
+                          <Text style={styles.infoEnRouteText}>
+                            En camino al destino • Seguimiento GPS activo
+                          </Text>
+                        </View>
+                        {gpsSignalLost || gpsPermissionDenied ? (
+                          <TouchableOpacity
+                            style={styles.gpsRecoveryBtn}
+                            onPress={() => handleConfirmarLlegada(true)}
+                            disabled={procesandoAccion}
+                          >
+                            <Text style={styles.gpsRecoveryText}>
+                              ¿Problemas con el GPS? Confirmar llegada en puerta
+                            </Text>
+                          </TouchableOpacity>
+                        ) : null}
+                      </View>
+                    )
+                  ) : (
+                    <TouchableOpacity
+                      style={[styles.actionBtnPrimary, { width: '100%' }]}
+                      onPress={handleIniciarServicio}
+                      disabled={procesandoAccion}
+                    >
+                      {procesandoAccion ? (
+                        <ActivityIndicator color="#FFFFFF" size="small" />
+                      ) : (
+                        <>
+                          <AppIcon name="timer" size={16} color="#FFFFFF" />
+                          <Text style={styles.actionBtnPrimaryText}>Iniciar servicio</Text>
+                        </>
+                      )}
+                    </TouchableOpacity>
+                  )}
+                </View>
+              ) : !isPro && activa ? (
+                <View style={{ width: '100%' }}>
+                  {esperandoConfirmacionCliente ? (
+                    <TouchableOpacity
+                      style={[styles.actionBtnPrimary, { width: '100%', marginTop: 10 }]}
+                      onPress={handleConfirmarPorCliente}
+                      disabled={procesandoAccion}
+                    >
+                      {procesandoAccion ? (
+                        <ActivityIndicator color="#FFFFFF" size="small" />
+                      ) : (
+                        <Text style={styles.actionBtnPrimaryText}>Confirmar contratación</Text>
+                      )}
                     </TouchableOpacity>
                   ) : null}
                   <TouchableOpacity
-                    style={[styles.startBtn, { flex: 1, marginTop: 0 }]}
-                    onPress={handleIniciar}
+                    style={styles.clientCancelBtn}
+                    onPress={handleCancelarBusqueda}
+                    disabled={cancelando}
                   >
-                    <Text style={styles.startBtnText}>Iniciar Servicio</Text>
+                    <Text style={styles.clientCancelBtnText}>
+                      {cancelando ? 'Cancelando...' : 'Cancelar servicio'}
+                    </Text>
                   </TouchableOpacity>
                 </View>
-              ) : !isPro && activa ? (
-                <TouchableOpacity
-                  style={styles.clientCancelBtn}
-                  onPress={handleCancelarBusqueda}
-                  disabled={cancelando}
-                >
-                  <Text style={styles.clientCancelBtnText}>
-                    {cancelando ? 'Cancelando...' : 'Cancelar servicio'}
-                  </Text>
-                </TouchableOpacity>
               ) : null}
-            </>
+            </View>
           )}
         </View>
       </View>
+
+      {/* Modal discreto y profesional de llegada al destino (EXCLUSIVO al detectar proximidad real <= 85m) */}
+      <Modal
+        visible={Boolean(arrivalPromptVisible && isPro && esDomicilio && !llegoAlDestino)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setArrivalPromptVisible(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <View style={styles.modalIconCircle}>
+              <AppIcon name="location" size={26} color={colors.accent} filled />
+            </View>
+            <Text style={styles.modalTitle}>¡Has llegado al destino!</Text>
+            <Text style={styles.modalDesc}>
+              Ya te encuentras en la ubicación del cliente. Cuando estés listo para comenzar,
+              confirma tu llegada.
+            </Text>
+
+            <TouchableOpacity
+              style={styles.modalPrimaryBtn}
+              onPress={() => handleConfirmarLlegada(false)}
+              disabled={procesandoAccion}
+            >
+              {procesandoAccion ? (
+                <ActivityIndicator color="#FFFFFF" size="small" />
+              ) : (
+                <Text style={styles.modalPrimaryBtnText}>Confirmar llegada</Text>
+              )}
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.modalSecondaryBtn}
+              onPress={() => setArrivalPromptVisible(false)}
+            >
+              <Text style={styles.modalSecondaryBtnText}>Ahora no</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
 
       <BottomMenu activeTab="Agenda" navigation={navigation} />
     </SafeAreaView>
@@ -230,33 +592,39 @@ const styles = StyleSheet.create({
   mapContainer: { flex: 1, position: 'relative' },
   topAddressPill: {
     position: 'absolute',
-    top: 14,
-    left: 18,
-    right: 18,
-    backgroundColor: colors.surface,
+    top: 12,
+    backgroundColor: 'rgba(255,255,255,0.96)',
     borderRadius: 16,
     borderWidth: 1,
     borderColor: colors.border,
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 14,
-    paddingVertical: 11,
+    paddingVertical: 10,
     elevation: 4,
   },
   backIcon: { paddingRight: 10 },
-  topAddressText: { flex: 1, fontSize: 13, fontWeight: '600', color: colors.textDark },
+  topStatusLabel: {
+    fontSize: 10.5,
+    fontWeight: '800',
+    color: colors.accent,
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+  },
+  topAddressText: { fontSize: 13, fontWeight: '600', color: colors.textDark, marginTop: 1 },
   bottomOverlay: {
     position: 'absolute',
-    bottom: 108,
-    left: 18,
-    right: 18,
     alignItems: 'center',
+  },
+  panelWrap: {
+    width: '100%',
+    maxWidth: 520,
   },
   searchingCard: {
     width: '100%',
     maxWidth: 520,
     backgroundColor: colors.primary,
-    borderRadius: 18,
+    borderRadius: 20,
     padding: 16,
     elevation: 5,
   },
@@ -269,7 +637,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  searchingTitle: { fontSize: 15.5, fontWeight: '800', color: '#FFFFFF' },
+  searchingTitle: { fontSize: 15.5, fontWeight: '700', color: '#FFFFFF' },
   searchingSub: { fontSize: 12, color: 'rgba(255,255,255,0.74)', marginTop: 3, lineHeight: 17 },
   searchingMeta: {
     flexDirection: 'row',
@@ -290,7 +658,6 @@ const styles = StyleSheet.create({
   cancelSearchText: { fontSize: 12, fontWeight: '700', color: colors.textDark },
   personCard: {
     width: '100%',
-    maxWidth: 520,
     flexDirection: 'row',
     alignItems: 'center',
     backgroundColor: colors.primary,
@@ -307,7 +674,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   personName: { fontSize: 15.5, fontWeight: '700', color: '#FFFFFF' },
-  etaText: { fontSize: 12, color: 'rgba(255,255,255,0.74)', marginTop: 2 },
+  etaText: { fontSize: 12, color: 'rgba(255,255,255,0.75)', marginTop: 2 },
   chatBtn: {
     width: 38,
     height: 38,
@@ -316,19 +683,81 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  startBtn: {
-    backgroundColor: colors.accent,
-    paddingHorizontal: 22,
-    paddingVertical: 12,
-    borderRadius: 14,
+  proActionsWrap: {
     marginTop: 10,
+    width: '100%',
+  },
+  infoEnRoutePill: {
+    width: '100%',
+    flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    backgroundColor: colors.accentSoft,
+    borderWidth: 1,
+    borderColor: colors.border,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderRadius: 14,
+  },
+  infoEnRouteText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: colors.accent,
+  },
+  gpsRecoveryBtn: {
+    marginTop: 8,
+    paddingVertical: 6,
+    alignItems: 'center',
+  },
+  gpsRecoveryText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: colors.textGray,
+    textDecorationLine: 'underline',
+  },
+  actionBtnPrimary: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    backgroundColor: colors.accent,
+    paddingHorizontal: 18,
+    paddingVertical: 13,
+    borderRadius: 14,
     elevation: 3,
   },
-  startBtnText: { fontSize: 13.5, fontWeight: '700', color: '#FFFFFF' },
+  actionBtnPrimaryText: { fontSize: 13.5, fontWeight: '700', color: '#FFFFFF' },
+  actionBtnOutline: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    paddingHorizontal: 16,
+    paddingVertical: 13,
+    borderRadius: 14,
+    elevation: 2,
+  },
+  actionBtnOutlineText: { fontSize: 13, fontWeight: '700', color: colors.textDark },
+  infoWaitingPill: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderRadius: 14,
+  },
+  infoWaitingText: { fontSize: 12.5, fontWeight: '600', color: colors.textDark },
   clientCancelBtn: {
     width: '100%',
-    maxWidth: 520,
     backgroundColor: colors.dangerSoft,
     borderWidth: 1,
     borderColor: 'rgba(184, 59, 59, 0.25)',
@@ -338,4 +767,69 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   clientCancelBtnText: { fontSize: 13, fontWeight: '700', color: colors.danger },
+
+  // Arrival Modal
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(20, 20, 19, 0.52)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 24,
+  },
+  modalCard: {
+    width: '100%',
+    maxWidth: 380,
+    backgroundColor: colors.surface,
+    borderRadius: 24,
+    padding: 24,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  modalIconCircle: {
+    width: 58,
+    height: 58,
+    borderRadius: 29,
+    backgroundColor: colors.accentSoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 14,
+  },
+  modalTitle: {
+    fontSize: 19,
+    fontWeight: '700',
+    color: colors.textDark,
+    textAlign: 'center',
+    marginBottom: 8,
+  },
+  modalDesc: {
+    fontSize: 13.5,
+    color: colors.textGray,
+    textAlign: 'center',
+    lineHeight: 20,
+    marginBottom: 20,
+  },
+  modalPrimaryBtn: {
+    width: '100%',
+    backgroundColor: colors.primary,
+    paddingVertical: 14,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modalPrimaryBtnText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#FFFFFF',
+  },
+  modalSecondaryBtn: {
+    marginTop: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+  },
+  modalSecondaryBtnText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    color: colors.textGray,
+  },
 });

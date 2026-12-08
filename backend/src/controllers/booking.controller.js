@@ -81,65 +81,167 @@ function enriquecerReserva(reserva) {
   };
 }
 
+function obtenerFechaLocalIsoBackend(dateObj = new Date()) {
+  const y = dateObj.getFullYear();
+  const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+  const d = String(dateObj.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function parsearHoraEnMinutosBackend(horaTexto) {
+  const raw = String(horaTexto || '').trim().toLowerCase().replace(/\./g, '').replace(/\s+/g, ' ');
+  const m = raw.match(/^(\d{1,2}):(\d{2})(?:\s*(am|pm))?$/i);
+  if (!m) return null;
+  let hh = Number(m[1]);
+  const mm = Number(m[2]);
+  const mer = m[3] ? m[3].toLowerCase() : null;
+  if (!Number.isInteger(hh) || !Number.isInteger(mm) || mm < 0 || mm > 59) return null;
+  if (mer === 'pm' && hh < 12) hh += 12;
+  else if (mer === 'am' && hh === 12) hh = 0;
+  if (hh < 0 || hh > 23) return null;
+  return hh * 60 + mm;
+}
+
+function validarFechaHoraFuturaBackend(fechaIso, horaTexto, ahoraDate = new Date(), anticipacionMin = 15) {
+  const fechaNorm = String(fechaIso || '').trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fechaNorm)) {
+    return { valido: false, motivo: 'La fecha de la reserva tiene un formato inválido (YYYY-MM-DD).' };
+  }
+  const hoyIso = obtenerFechaLocalIsoBackend(ahoraDate);
+  if (fechaNorm < hoyIso) {
+    return { valido: false, motivo: 'No se permiten reservas en fechas anteriores al día actual.' };
+  }
+  const minsSlot = parsearHoraEnMinutosBackend(horaTexto);
+  if (minsSlot === null) {
+    return { valido: false, motivo: 'El formato del horario seleccionado no es válido.' };
+  }
+  if (fechaNorm === hoyIso) {
+    const minsAhora = ahoraDate.getHours() * 60 + ahoraDate.getMinutes();
+    if (minsSlot <= minsAhora + anticipacionMin) {
+      return {
+        valido: false,
+        motivo: `El horario ${horaTexto} ya pasó para el día de hoy. Selecciona un horario posterior o un día futuro.`,
+      };
+    }
+  }
+  return { valido: true, motivo: null };
+}
+
 async function crearSolicitudOReserva(body) {
   const {
     cliente_id,
+    profesional_id,
     servicio_id,
     local_id = null,
     modalidad = SERVICE_MODALITIES.DOMICILIO,
-    fecha_programada = new Date().toISOString().slice(0, 10),
-    hora_programada = '15:00',
-    direccion_servicio = 'Cra. 100 #11-60, Ciudad Jardín, Cali',
-    referencia_direccion = 'Portería Principal',
-    latitud_servicio = 3.3712,
-    longitud_servicio = -76.5320,
+    fecha_programada = obtenerFechaLocalIsoBackend(new Date()),
+    hora_programada = '09:00 AM',
+    direccion_servicio = '',
+    referencia_direccion = '',
+    latitud_servicio = null,
+    longitud_servicio = null,
     metodo_pago_cliente = 'efectivo',
     notas_cliente = '',
+    ahora_referencia_iso = null,
   } = body || {};
 
-  const cliente =
-    db.clientes.find((c) => c.id === cliente_id || c.usuario_id === cliente_id) || db.clientes[0];
-  const servicio = db.servicios.find((s) => s.id === servicio_id) || db.servicios[0];
-
-  if (! SERVICE_MODALITIES.DOMICILIO && ! SERVICE_MODALITIES.LOCAL) {
-    const err = new Error('Modalidad inválida');
+  if (!profesional_id) {
+    const err = new Error(
+      'Debes seleccionar un profesional específico. No se permiten solicitudes masivas o sin profesional asignado.'
+    );
     err.statusCode = 400;
     throw err;
   }
 
-  const proDelServicio = db.profesionales.find((p) => p.id === servicio.profesional_id);
-  const recargoDomicilioCop =
-    modalidad === SERVICE_MODALITIES.DOMICILIO
-      ? Number(proDelServicio?.tarifa_domicilio_cop ?? 8000)
-      : 0;
-  const precioServicioCop = servicio.precio_cop;
-  const precioTotalCop = precioServicioCop + recargoDomicilioCop;
-  const valorComisionCop = calcularComisionCOP(precioTotalCop);
+  const refNow = ahora_referencia_iso ? new Date(ahora_referencia_iso) : new Date();
+  const validacionHorario = validarFechaHoraFuturaBackend(fecha_programada, hora_programada, refNow);
+  if (!validacionHorario.valido) {
+    const err = new Error(validacionHorario.motivo);
+    err.statusCode = 400;
+    err.code = 'PAST_TIME_SLOT';
+    throw err;
+  }
 
-  const candidatosCercanos = buscarProfesionalesCercanos({
-    latitud: Number(latitud_servicio),
-    longitud: Number(longitud_servicio),
-    radioMaxKm: 20,
-    precioEstimadoCop: precioTotalCop,
-    modalidad,
-  });
+  const cliente = db.clientes.find((c) => c.id === cliente_id || c.usuario_id === cliente_id) || null;
+  const servicio = db.servicios.find((s) => s.id === servicio_id) || null;
+  const proSeleccionado =
+    db.profesionales.find(
+      (p) => String(p.id) === String(profesional_id) || String(p.usuario_id) === String(profesional_id)
+    ) || null;
+
+  if (!proSeleccionado) {
+    const err = new Error('El profesional seleccionado no existe o no está activo.');
+    err.statusCode = 404;
+    throw err;
+  }
+
+  // Verificar duplicidad de horario para ese mismo profesional
+  const estadosActivos = [
+    'pendiente_aceptacion_profesional',
+    'aceptada_por_profesional',
+    'confirmada_por_cliente',
+    BOOKING_STATES.ACEPTADO,
+    BOOKING_STATES.EN_CAMINO,
+    BOOKING_STATES.LLEGO,
+    BOOKING_STATES.EN_SERVICIO,
+  ];
+  const conflictoHorario = db.reservas_solicitudes.find(
+    (r) =>
+      String(r.profesional_id) === String(proSeleccionado.id) &&
+      String(r.fecha_programada) === String(fecha_programada) &&
+      String(r.hora_programada).trim() === String(hora_programada).trim() &&
+      estadosActivos.includes(r.estado)
+  );
+  if (conflictoHorario) {
+    const err = new Error(
+      `El horario ${hora_programada} del ${fecha_programada} ya está reservado con este profesional.`
+    );
+    err.statusCode = 409;
+    throw err;
+  }
+
+  const recargoDomicilioCop = 0;
+  const precioServicioCop = Number(servicio?.precio_cop || body?.precio_servicio_cop || 0);
+  if (precioServicioCop <= 0) {
+    const err = new Error('Precio del servicio inválido.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const precioTotalCop = precioServicioCop + recargoDomicilioCop;
+  const valorComisionCop = metodo_pago_cliente === 'efectivo' ? 0 : calcularComisionCOP(precioTotalCop);
 
   const localSeleccionado =
     modalidad === SERVICE_MODALITIES.LOCAL
-      ? db.negocios_locales.find((l) => l.id === (local_id || servicio.local_id)) ||
-        db.negocios_locales[0]
+      ? db.negocios_locales.find((l) => l.id === (local_id || servicio?.local_id)) || null
+      : null;
+
+  const tieneCoordsSrv =
+    latitud_servicio !== null &&
+    longitud_servicio !== null &&
+    Number.isFinite(Number(latitud_servicio)) &&
+    Number.isFinite(Number(longitud_servicio));
+  const distanciaKm =
+    tieneCoordsSrv &&
+    Number.isFinite(Number(proSeleccionado.latitud_actual)) &&
+    Number.isFinite(Number(proSeleccionado.longitud_actual))
+      ? calcularDistanciaKm(
+          Number(proSeleccionado.latitud_actual),
+          Number(proSeleccionado.longitud_actual),
+          Number(latitud_servicio),
+          Number(longitud_servicio)
+        )
       : null;
 
   const nuevaReserva = {
     id: crypto.randomUUID(),
     codigo_reserva: `BF-${Math.floor(10000 + Math.random() * 90000)}`,
-    cliente_id: cliente.id,
-    profesional_id: null,
-    servicio_id: servicio.id,
+    cliente_id: cliente ? cliente.id : cliente_id,
+    profesional_id: proSeleccionado.id,
+    servicio_id: servicio ? servicio.id : servicio_id,
     local_id: localSeleccionado ? localSeleccionado.id : null,
     modalidad,
-    es_inmediata_flash: modalidad === SERVICE_MODALITIES.DOMICILIO,
-    estado: BOOKING_STATES.BUSCANDO_PROFESIONAL,
+    es_inmediata_flash: false,
+    estado: 'pendiente_aceptacion_profesional',
     fecha_programada,
     hora_programada,
     direccion_servicio:
@@ -147,18 +249,18 @@ async function crearSolicitudOReserva(body) {
         ? `${localSeleccionado.nombre_local} — ${localSeleccionado.direccion}`
         : direccion_servicio,
     referencia_direccion,
-    ciudad: 'Cali',
-    latitud_servicio: Number(latitud_servicio),
-    longitud_servicio: Number(longitud_servicio),
-    latitud_profesional: null,
-    longitud_profesional: null,
-    distancia_estimada_km: candidatosCercanos[0] ? candidatosCercanos[0].distancia_km : 1.2,
-    tiempo_estimado_minutos: candidatosCercanos[0] ? candidatosCercanos[0].tiempo_estimado_min : 6,
+    ciudad: proSeleccionado.ciudad || 'Cali',
+    latitud_servicio: tieneCoordsSrv ? Number(latitud_servicio) : null,
+    longitud_servicio: tieneCoordsSrv ? Number(longitud_servicio) : null,
+    latitud_profesional: proSeleccionado.latitud_actual ?? null,
+    longitud_profesional: proSeleccionado.longitud_actual ?? null,
+    distancia_estimada_km: distanciaKm,
+    tiempo_estimado_minutos: distanciaKm !== null ? calcularETAMinutos(distanciaKm) : null,
     puntos_ruta: [],
     precio_servicio_cop: precioServicioCop,
     recargo_domicilio_cop: recargoDomicilioCop,
     precio_total_cop: precioTotalCop,
-    porcentaje_comision: 10,
+    porcentaje_comision: metodo_pago_cliente === 'efectivo' ? 0 : 10,
     valor_comision_cop: valorComisionCop,
     metodo_pago_cliente,
     notas_cliente,
@@ -169,64 +271,60 @@ async function crearSolicitudOReserva(body) {
 
   db.reservas_solicitudes.unshift(nuevaReserva);
 
-  for (const pro of candidatosCercanos.slice(0, 3)) {
-    await enviarNotificacion({
-      usuarioId: pro.usuario_id,
-      reservaId: nuevaReserva.id,
-      titulo: `¡Nueva solicitud (${formatCOP(precioTotalCop)} COP)!`,
-      mensaje: `${servicio.nombre} a ${pro.distancia_km} km. Comisión 10%: ${formatCOP(valorComisionCop)} COP.`,
-      tipo: 'reserva_nueva',
-    });
-  }
+  // Notificación exclusiva al único profesional seleccionado
+  await enviarNotificacion({
+    usuarioId: proSeleccionado.usuario_id,
+    reservaId: nuevaReserva.id,
+    titulo: `Nueva solicitud directa (${formatCOP(precioTotalCop)} COP)`,
+    mensaje: `${servicio ? servicio.nombre : 'Servicio'} para ${fecha_programada} a las ${hora_programada}.`,
+    tipo: 'PRO_NEW_REQUEST',
+  });
 
   emitRealtimeEvent('reservas_solicitudes', 'INSERT', nuevaReserva);
 
   return {
     exito: true,
-    mensaje: 'Solicitud creada exitosamente.',
+    mensaje: 'Solicitud enviada exclusivamente al profesional seleccionado.',
     reserva: enriquecerReserva(nuevaReserva),
   };
 }
 
-async function rechazarYReasignarReserva(reservaId, profesionalId, motivo = 'Ocupado') {
-  const reserva = db.reservas_solicitudes.find((r) => r.id === reservaId);
+async function rechazarYReasignarReserva(reservaId, profesionalId, motivo = 'No disponible') {
+  const reserva = db.reservas_solicitudes.find((r) => r.id === reservaId || r.codigo_reserva === reservaId);
   if (!reserva) {
     const err = new Error('Reserva no encontrada.');
     err.statusCode = 404;
     throw err;
   }
 
-  if (!reserva.profesionales_rechazados.includes(profesionalId)) {
-    reserva.profesionales_rechazados.push(profesionalId);
+  const proSolicitante = db.profesionales.find(
+    (p) => String(p.id) === String(profesionalId) || String(p.usuario_id) === String(profesionalId)
+  );
+  if (
+    reserva.profesional_id &&
+    (!proSolicitante || String(reserva.profesional_id) !== String(proSolicitante.id))
+  ) {
+    const err = new Error('No tienes autorización para rechazar una solicitud asignada a otro profesional.');
+    err.statusCode = 403;
+    throw err;
   }
 
-  const siguientes = buscarProfesionalesCercanos({
-    latitud: reserva.latitud_servicio,
-    longitud: reserva.longitud_servicio,
-    radioMaxKm: 25,
-    precioEstimadoCop: reserva.precio_total_cop,
-    modalidad: reserva.modalidad,
-    excluidosIds: reserva.profesionales_rechazados,
-  });
+  reserva.estado = 'rechazada_por_profesional';
+  reserva.motivo_cancelacion = motivo;
+  reserva.actualizado_en = new Date().toISOString();
 
-  if (siguientes.length > 0) {
-    const sig = siguientes[0];
+  const cliente = db.clientes.find((c) => c.id === reserva.cliente_id);
+  if (cliente) {
     await enviarNotificacion({
-      usuarioId: sig.usuario_id,
+      usuarioId: cliente.usuario_id,
       reservaId: reserva.id,
-      titulo: `Solicitud reasignada (${formatCOP(reserva.precio_total_cop)} COP)`,
-      mensaje: `Motivo anterior: ${motivo}. Acepta el servicio ahora.`,
-      tipo: 'reserva_nueva',
+      titulo: 'Solicitud rechazada por el profesional',
+      mensaje: `El profesional seleccionado no puede atender la cita (${motivo}). Puedes elegir otro horario o profesional.`,
+      tipo: 'CLIENT_PRO_REJECTED',
     });
-    return {
-      exito: true,
-      reasignada: true,
-      siguiente_profesional: sig.nombre_artistico,
-      reserva: enriquecerReserva(reserva),
-    };
   }
 
-  reserva.estado = BOOKING_STATES.SIN_PROFESIONAL;
+  emitRealtimeEvent('reservas_solicitudes', 'UPDATE', reserva);
   return {
     exito: true,
     reasignada: false,
@@ -235,12 +333,37 @@ async function rechazarYReasignarReserva(reservaId, profesionalId, motivo = 'Ocu
 }
 
 async function cambiarEstadoServicio(reservaId, body) {
-  const { nuevo_estado, latitud, longitud, motivo_cancelacion } = body || {};
-  const reserva = db.reservas_solicitudes.find((r) => r.id === reservaId);
+  const { nuevo_estado, latitud, longitud, motivo_cancelacion, profesional_id, cliente_id } =
+    body || {};
+  const reserva = db.reservas_solicitudes.find(
+    (r) => r.id === reservaId || r.codigo_reserva === reservaId
+  );
   if (!reserva) {
     const err = new Error('Reserva no encontrada.');
     err.statusCode = 404;
     throw err;
+  }
+
+  if (profesional_id && reserva.profesional_id) {
+    const proActor = db.profesionales.find(
+      (p) => String(p.id) === String(profesional_id) || String(p.usuario_id) === String(profesional_id)
+    );
+    if (!proActor || String(reserva.profesional_id) !== String(proActor.id)) {
+      const err = new Error('No tienes autorización para modificar una solicitud de otro profesional.');
+      err.statusCode = 403;
+      throw err;
+    }
+  }
+
+  if (cliente_id && reserva.cliente_id && String(reserva.cliente_id) !== String(cliente_id)) {
+    const cliActor = db.clientes.find(
+      (c) => String(c.id) === String(cliente_id) || String(c.usuario_id) === String(cliente_id)
+    );
+    if (!cliActor || String(reserva.cliente_id) !== String(cliActor.id)) {
+      const err = new Error('No tienes autorización para modificar una solicitud de otro cliente.');
+      err.statusCode = 403;
+      throw err;
+    }
   }
 
   const permitidos = VALID_STATE_TRANSITIONS[reserva.estado] || [];
@@ -302,11 +425,23 @@ async function cambiarEstadoServicio(reservaId, body) {
 
 function actualizarUbicacionEnVivo(reservaId, body) {
   const { profesional_id, latitud, longitud } = body || {};
-  const reserva = db.reservas_solicitudes.find((r) => r.id === reservaId);
+  const reserva = db.reservas_solicitudes.find(
+    (r) => r.id === reservaId || r.codigo_reserva === reservaId
+  );
   if (!reserva) {
     const err = new Error('Reserva no encontrada.');
     err.statusCode = 404;
     throw err;
+  }
+  if (profesional_id && reserva.profesional_id) {
+    const proActor = db.profesionales.find(
+      (p) => String(p.id) === String(profesional_id) || String(p.usuario_id) === String(profesional_id)
+    );
+    if (!proActor || String(reserva.profesional_id) !== String(proActor.id)) {
+      const err = new Error('No tienes autorización para actualizar la ubicación de otro profesional.');
+      err.statusCode = 403;
+      throw err;
+    }
   }
 
   const lat = Number(latitud);
@@ -372,6 +507,7 @@ async function calificarServicio(reservaId, body) {
 }
 
 module.exports = {
+  validarFechaHoraFuturaBackend,
   enriquecerReserva,
   crearSolicitudOReserva,
   aceptarServicioConComisionTransaccional,

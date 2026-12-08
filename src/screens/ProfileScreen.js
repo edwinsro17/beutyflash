@@ -158,19 +158,12 @@ export default function ProfileScreen({ navigation }) {
           {/* Menú según rol */}
           <View className="bg-surface border border-hairline rounded-2xl mb-4 overflow-hidden">
             {isPro ? (
-              <>
-                <MenuRow
-                  icon="credit-card"
-                  label="Tarjeta de retiro"
-                  onPress={() => navigation.navigate('PaymentMethods', { rolUso: 'retiro_pro' })}
-                />
-                <MenuRow
-                  icon="plus-circle"
-                  label="Recargar billetera"
-                  onPress={() => navigation.navigate('WalletRecharge')}
-                  isLast
-                />
-              </>
+              <MenuRow
+                icon="credit-card"
+                label="Medios de retiro"
+                onPress={() => navigation.navigate('WithdrawMoney')}
+                isLast
+              />
             ) : (
               <>
                 <MenuRow

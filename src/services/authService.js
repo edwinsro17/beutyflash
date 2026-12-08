@@ -119,6 +119,20 @@ async function directSupabaseAuth(endpoint, body) {
         { user_id: fila.id, role: 'CLIENT' },
         'user_id,role'
       ).catch(() => {});
+      // Inicializar saldo inicial exacto en $0 COP sin sobrescribir si existiera
+      await SupabaseRepository.insertIgnore(
+        'billetera_profesional',
+        {
+          profesional_id: Number(fila.id),
+          saldo_disponible_cop: 0,
+          total_recargado_cop: 0,
+          total_comisiones_pagadas_cop: 0,
+          recarga_minima_cop: 10000,
+        },
+        'profesional_id'
+      ).catch(() => {});
+      sessionStore.wallet.saldo_disponible_cop = 0;
+      sessionStore.wallet.transacciones = [];
       await guardarSesionPersistente({ usuarioId: fila.id, token, selectedMode: 'cliente' });
     }
     return {
@@ -203,6 +217,23 @@ async function directSupabaseAuth(endpoint, body) {
         estado: 'activo',
       }).catch(() => null);
       filaPro = Array.isArray(proRes) ? proRes[0] : proRes;
+
+      // Inicializar billetera profesional en $0 COP exactos (ON CONFLICT DO NOTHING)
+      await SupabaseRepository.insertIgnore(
+        'billetera_profesional',
+        {
+          profesional_id: Number(filaUsuario.id),
+          saldo_disponible_cop: 0,
+          total_recargado_cop: 0,
+          total_comisiones_pagadas_cop: 0,
+          recarga_minima_cop: 10000,
+        },
+        'profesional_id'
+      ).catch(() => {});
+      sessionStore.wallet.saldo_disponible_cop = 0;
+      sessionStore.wallet.total_recargado_cop = 0;
+      sessionStore.wallet.total_comisiones_pagadas_cop = 0;
+      sessionStore.wallet.transacciones = [];
     }
     const token = `sb-pro-${filaUsuario?.id || Date.now()}`;
     if (filaUsuario?.id) {
@@ -413,6 +444,19 @@ export async function activarPerfilProfesionalEnCuentaActual(datosPro) {
       modalidad_activa: 'PROFESSIONAL',
       rol: 'profesional',
     }).catch(() => {});
+
+    // Inicializar billetera en $0 COP solo si aún no existe (nunca sobrescribir saldo previo)
+    await SupabaseRepository.insertIgnore(
+      'billetera_profesional',
+      {
+        profesional_id: Number(userId),
+        saldo_disponible_cop: 0,
+        total_recargado_cop: 0,
+        total_comisiones_pagadas_cop: 0,
+        recarga_minima_cop: 10000,
+      },
+      'profesional_id'
+    ).catch(() => {});
   } catch (_e) {}
 
   sessionStore.roles = ['CLIENT', 'PROFESSIONAL'];

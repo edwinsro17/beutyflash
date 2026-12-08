@@ -21,6 +21,10 @@ const { env } = require('../../config/env');
 const { db, supabaseRest, emitRealtimeEvent } = require('../../config/supabaseClient');
 const { formatCOP } = require('../../config/constants');
 const { dispatchTargetedNotification } = require('../notifications/notificationCenter.service');
+const {
+  getActivePayoutProvider,
+  MOCK_PAYOUT_FAIL_TEST_AMOUNT_COP,
+} = require('../payouts/mockPayout.service');
 
 const WOMPI_CONFIG = Object.freeze({
   API_BASE_URL: (env.WOMPI_ENVIRONMENT || 'https://sandbox.wompi.co/v1').replace(/\/+$/, ''),
@@ -63,6 +67,8 @@ const WOMPI_SANDBOX_TEST_PARAMS = Object.freeze({
 const paymentAttemptsMap = new Map();
 const walletTransactionsList = [];
 const processedIdempotencyKeys = new Map();
+const inFlightWompiPayments = new Map();
+const approvedBookingPayments = new Map();
 
 let financialLock = Promise.resolve();
 function runWithFinancialLock(taskFn) {
@@ -76,9 +82,45 @@ function computeWompiIntegritySignature(reference, amountInCents, currency = 'CO
   return crypto.createHash('sha256').update(raw).digest('hex');
 }
 
-function computeWompiWebhookChecksum({ transactionId, status, amountInCents, timestamp }) {
+function getNestedValue(obj, dotPath) {
+  if (!obj || !dotPath) return '';
+  return String(dotPath)
+    .split('.')
+    .reduce((acc, part) => (acc != null && acc[part] !== undefined ? acc[part] : ''), obj);
+}
+
+/**
+ * Calcula el checksum oficial de eventos Wompi (`transaction.updated`):
+ * - Si el evento trae `signature.properties`, concatena dinámicamente cada ruta sobre `payload.data`
+ *   + `timestamp` + `WOMPI_EVENTS_SECRET` (especificación oficial de Wompi).
+ * - Si no trae `properties`, usa el orden estándar `transaction.id`, `transaction.status`, `transaction.amount_in_cents`.
+ */
+function computeWompiWebhookChecksum({
+  transactionId,
+  status,
+  amountInCents,
+  timestamp,
+  payload = null,
+}) {
+  const props = payload?.signature?.properties;
+  if (Array.isArray(props) && props.length > 0 && payload?.data) {
+    const dynamicPrefix = props.map((propPath) => String(getNestedValue(payload.data, propPath))).join('');
+    const rawDynamic = `${dynamicPrefix}${timestamp}${WOMPI_CONFIG.EVENTS_SECRET}`;
+    return crypto.createHash('sha256').update(rawDynamic).digest('hex');
+  }
   const raw = `${transactionId}${status}${amountInCents}${timestamp}${WOMPI_CONFIG.EVENTS_SECRET}`;
   return crypto.createHash('sha256').update(raw).digest('hex');
+}
+
+function safeCompareHexChecksums(provided, expected) {
+  const a = String(provided || '').trim().toLowerCase();
+  const b = String(expected || '').trim().toLowerCase();
+  if (!a || !b || a.length !== b.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  } catch (_e) {
+    return a === b;
+  }
 }
 
 function evaluateWompiSandboxPaymentOutcome(paymentMethodType, paymentDetails = {}) {
@@ -263,6 +305,7 @@ function getOrCreateProfessionalWallet(professionalId) {
       id: db.billeteras_profesional.length + 1,
       profesional_id: professionalId,
       saldo_disponible_cop: 0,
+      saldo_retenido_cop: 0,
       prepaid_balance_cop: 0,
       total_recargado_cop: 0,
       total_comisiones_pagadas_cop: 0,
@@ -278,6 +321,7 @@ function getOrCreateProfessionalWallet(professionalId) {
     };
     db.billeteras_profesional.push(wallet);
   }
+  wallet.saldo_retenido_cop = Math.max(0, Number(wallet.saldo_retenido_cop) || 0);
   wallet.prepaid_balance_cop = wallet.saldo_disponible_cop;
   wallet.platform_earned_commissions_cop =
     wallet.comisiones_ganadas_plataforma_cop || wallet.total_comisiones_pagadas_cop || 0;
@@ -297,6 +341,7 @@ function getProfessionalWalletSummary(professionalId) {
     billetera: {
       profesional_id: wallet.profesional_id,
       saldo_disponible_cop: wallet.saldo_disponible_cop,
+      saldo_retenido_cop: wallet.saldo_retenido_cop || 0,
       prepaid_balance_cop: wallet.saldo_disponible_cop,
       saldo_formateado: formatCOP(wallet.saldo_disponible_cop),
       total_recargado_cop: wallet.total_recargado_cop,
@@ -435,7 +480,7 @@ async function createWompiSandboxTransaction(
     await supabaseRest('payment_attempts', {
       method: 'POST',
       body: {
-        professional_id: Number(professionalId) || 2,
+        professional_id: Number(professionalId),
         reference,
         idempotency_key: idempKey,
         provider: 'WOMPI_SANDBOX',
@@ -444,7 +489,9 @@ async function createWompiSandboxTransaction(
         currency: 'COP',
         integrity_signature: integritySignature,
         payment_method_type: attempt.payment_method_type,
+        purpose: normalizedPurpose,
         status: 'PENDING',
+        webhook_verified: false,
       },
     });
   } catch (_e) {}
@@ -462,6 +509,7 @@ async function createWompiSandboxTransaction(
       amount_cop: rawNumber,
       amount_in_cents: amountInCents,
       signature_integrity: integritySignature,
+      server_signed: true,
       acceptance_token: acceptanceToken,
       payment_method_type: attempt.payment_method_type,
       checkout_url: `${WOMPI_CONFIG.SANDBOX_CHECKOUT_URL}?public-key=${WOMPI_CONFIG.PUBLIC_KEY}&currency=COP&amount-in-cents=${amountInCents}&reference=${reference}&signature%3Aintegrity=${integritySignature}`,
@@ -610,10 +658,44 @@ async function requestAdminWompiRechargeVoid(
   };
 }
 
+function sleepBackendMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function pollRealWompiTransactionStatus(wompiTxId, maxPoll = 5) {
+  if (!wompiTxId) return null;
+  let latest = null;
+  for (let i = 0; i < maxPoll; i++) {
+    try {
+      const controller = new AbortController();
+      const t = setTimeout(() => controller.abort(), 2500);
+      const res = await fetch(
+        `${WOMPI_CONFIG.API_BASE_URL}/transactions/${encodeURIComponent(wompiTxId)}`,
+        { signal: controller.signal }
+      );
+      clearTimeout(t);
+      if (res.ok) {
+        const json = await res.json().catch(() => ({}));
+        if (json?.data) {
+          latest = json.data;
+          const st = String(latest.status || '').toUpperCase();
+          if (st && st !== 'PENDING') {
+            return latest;
+          }
+        }
+      }
+    } catch (_e) {}
+    if (i < maxPoll - 1) {
+      await sleepBackendMs(1000);
+    }
+  }
+  return latest;
+}
+
 async function postRealTransactionToWompiSandboxApi(attempt, paymentMethodType, paymentDetails) {
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4500);
+    const timer = setTimeout(() => controller.abort(), 12000);
 
     const merchRes = await fetch(
       `${WOMPI_CONFIG.API_BASE_URL}/merchants/${WOMPI_CONFIG.PUBLIC_KEY}`,
@@ -625,17 +707,24 @@ async function postRealTransactionToWompiSandboxApi(attempt, paymentMethodType, 
       merchJson?.data?.presigned_personal_data_auth?.acceptance_token || undefined;
     if (!acceptanceToken) {
       clearTimeout(timer);
-      return null;
+      return {
+        ok: false,
+        httpStatus: merchRes.status,
+        error:
+          merchJson?.error?.reason ||
+          'Wompi Sandbox no devolvió acceptance_token. Verifica WOMPI_PUBLIC_KEY.',
+      };
     }
 
     const type = String(paymentMethodType || 'CARD').toUpperCase();
-    let paymentMethodPayload = { type: 'NEQUI', phone_number: '3991111111' };
+    let paymentMethodPayload = null;
 
     if (type === 'CARD' || type === 'CARD_SANDBOX') {
-      const cleanCard = String(paymentDetails.card_number || '4242424242424242').replace(
-        /\D/g,
-        ''
-      );
+      const cleanCard = String(paymentDetails.card_number || '').replace(/\D/g, '');
+      if (!cleanCard) {
+        clearTimeout(timer);
+        return { ok: false, error: 'Número de tarjeta ausente para tokenizar en Wompi Sandbox.' };
+      }
       const [expMonth = '08', expYear = '29'] = String(
         paymentDetails.exp_date || '08/29'
       ).split('/');
@@ -648,9 +737,9 @@ async function postRealTransactionToWompiSandboxApi(attempt, paymentMethodType, 
         body: JSON.stringify({
           number: cleanCard,
           cvc: String(paymentDetails.cvc || '123'),
-          exp_month: expMonth.padStart(2, '0'),
-          exp_year: expYear.slice(-2),
-          card_holder: String(paymentDetails.card_holder || 'EDWIN RODRIGUEZ'),
+          exp_month: expMonth.trim().padStart(2, '0'),
+          exp_year: expYear.trim().slice(-2),
+          card_holder: String(paymentDetails.card_holder || 'APPROVED'),
         }),
         signal: controller.signal,
       });
@@ -661,11 +750,18 @@ async function postRealTransactionToWompiSandboxApi(attempt, paymentMethodType, 
           token: tokJson.data.id,
           installments: 1,
         };
+      } else {
+        clearTimeout(timer);
+        const tokErrMsg =
+          tokJson?.error?.messages
+            ? JSON.stringify(tokJson.error.messages)
+            : tokJson?.error?.reason || `Error tokenizando tarjeta en Wompi (HTTP ${tokRes.status}).`;
+        return { ok: false, httpStatus: tokRes.status, error: tokErrMsg };
       }
     } else if (type === 'NEQUI' || type === 'NEQUI_SANDBOX') {
       paymentMethodPayload = {
         type: 'NEQUI',
-        phone_number: String(paymentDetails.phone_number || '3991111111').replace(/\D/g, ''),
+        phone_number: String(paymentDetails.phone_number || '').replace(/\D/g, ''),
       };
     } else if (type === 'PSE' || type === 'PSE_SANDBOX') {
       paymentMethodPayload = {
@@ -674,15 +770,23 @@ async function postRealTransactionToWompiSandboxApi(attempt, paymentMethodType, 
         user_legal_id_type: String(paymentDetails.user_legal_id_type || 'CC'),
         user_legal_id: String(paymentDetails.user_legal_id || '1999888777'),
         financial_institution_code: String(paymentDetails.financial_institution_code || '1'),
-        payment_description: 'Recarga Billetera BeautyFlash',
+        payment_description: 'Pago BeautyFlash Sandbox',
       };
-    } else if (type === 'BANCOLOMBIA_QR') {
+    } else if (type === 'BANCOLOMBIA_QR' || type === 'BANCOLOMBIA_TRANSFER') {
       paymentMethodPayload = {
         type: 'BANCOLOMBIA_QR',
-        payment_description: 'Recarga Billetera BeautyFlash',
+        payment_description: 'Pago BeautyFlash Sandbox',
         sandbox_status: String(paymentDetails.sandbox_status || 'APPROVED'),
       };
     }
+
+    if (!paymentMethodPayload) {
+      clearTimeout(timer);
+      return { ok: false, error: `Método de pago ${type} no soportado para envío directo a Wompi.` };
+    }
+
+    const customerEmail =
+      String(paymentDetails.customer_email || '').trim() || 'pagos@beautyflash.co';
 
     const txRes = await fetch(`${WOMPI_CONFIG.API_BASE_URL}/transactions`, {
       method: 'POST',
@@ -695,7 +799,7 @@ async function postRealTransactionToWompiSandboxApi(attempt, paymentMethodType, 
         ...(personalAuthToken ? { accept_personal_auth: personalAuthToken } : {}),
         amount_in_cents: attempt.amount_in_cents,
         currency: 'COP',
-        customer_email: 'edwinsro17@gmail.com',
+        customer_email: customerEmail,
         reference: attempt.reference,
         signature: attempt.integrity_signature,
         payment_method: paymentMethodPayload,
@@ -704,86 +808,172 @@ async function postRealTransactionToWompiSandboxApi(attempt, paymentMethodType, 
     });
     clearTimeout(timer);
     const txJson = await txRes.json().catch(() => ({}));
-    return txJson?.data || null;
-  } catch (_e) {
-    return null;
+    const createdTx = txJson?.data || null;
+    if (!createdTx?.id) {
+      const txErrMsg =
+        txJson?.error?.messages
+          ? JSON.stringify(txJson.error.messages)
+          : txJson?.error?.reason || `Wompi rechazó la creación de transacción (HTTP ${txRes.status}).`;
+      return { ok: false, httpStatus: txRes.status, error: txErrMsg };
+    }
+
+    if (String(createdTx.status || '').toUpperCase() === 'PENDING') {
+      const polled = await pollRealWompiTransactionStatus(createdTx.id, 6);
+      if (polled) return { ok: true, tx: polled };
+    }
+    return { ok: true, tx: createdTx };
+  } catch (e) {
+    return {
+      ok: false,
+      error: e?.name === 'AbortError' ? 'Tiempo de espera agotado conectando con Wompi Sandbox.' : e?.message || 'Error de red conectando con Wompi Sandbox.',
+    };
   }
 }
 
 async function executeWompiSandboxPaymentAndWebhook(professionalId, body) {
   const reference = String(body.reference || '').trim();
+  const bookingCode = body.booking_code ? String(body.booking_code).trim() : null;
   const paymentMethodType = String(body.payment_method_type || 'CARD').toUpperCase();
-  const paymentDetails = body.payment_details || {};
+  const paymentDetails = {
+    ...(body.payment_details || {}),
+    ...(body.customer_email ? { customer_email: body.customer_email } : {}),
+  };
 
-  let attempt = paymentAttemptsMap.get(reference);
-  if (!attempt) {
-    const created = await createWompiSandboxTransaction(professionalId, {
-      amount_cop: Number(body.amount_cop || 20000),
-      payment_method_type: paymentMethodType,
-      purpose: body.purpose || (reference.startsWith('BF-SRV-') ? 'SERVICE_PAYMENT' : 'WALLET_RECHARGE'),
-      booking_code: body.booking_code || null,
-      net_professional_cop: body.net_professional_cop || null,
-    });
-    attempt = paymentAttemptsMap.get(created.wompi_sandbox.reference);
+  // PROTECCIÓN ANTI-DUPLICADO 1: Si esta reserva ya tiene un pago APPROVED, devolver resultado idempotente sin volver a cobrar
+  if (bookingCode && approvedBookingPayments.has(bookingCode)) {
+    const prevApproved = approvedBookingPayments.get(bookingCode);
+    return {
+      ...prevApproved,
+      idempotente: true,
+      mensaje: `La reserva ${bookingCode} ya cuenta con un pago aprobado (${prevApproved.wompi_transaction_id}). Se evitó un cobro duplicado.`,
+    };
   }
 
-  const remoteWompiTx = await postRealTransactionToWompiSandboxApi(
-    attempt,
-    paymentMethodType,
-    paymentDetails
-  );
-  const evaluation = evaluateWompiSandboxPaymentOutcome(paymentMethodType, paymentDetails);
-  const wompiTxId =
-    remoteWompiTx?.id || `11004-${Date.now()}-${crypto.randomInt(10000, 99999)}`;
-  const timestamp = Math.floor(Date.now() / 1000);
-  const eventChecksum = computeWompiWebhookChecksum({
-    transactionId: wompiTxId,
-    status: evaluation.status,
-    amountInCents: attempt.amount_in_cents,
-    timestamp,
-  });
+  // PROTECCIÓN ANTI-DUPLICADO 2: Si ya hay un intento aprobado para esta misma referencia, devolverlo sin llamar de nuevo a Wompi
+  const existingAttempt = reference ? paymentAttemptsMap.get(reference) : null;
+  if (existingAttempt?.status === 'APPROVED' && existingAttempt?.webhook_verified) {
+    return {
+      exito: true,
+      idempotente: true,
+      status: 'APPROVED',
+      reference: existingAttempt.reference,
+      wompi_transaction_id: existingAttempt.wompi_transaction_id,
+      amount_cop: existingAttempt.amount_cop,
+      mensaje: 'Esta referencia ya fue aprobada en Wompi. Se evitó crear una segunda transacción.',
+    };
+  }
 
-  const webhookPayload = {
-    event: 'transaction.updated',
-    timestamp,
-    environment: 'test',
-    signature: {
-      properties: ['transaction.id', 'transaction.status', 'transaction.amount_in_cents'],
-      checksum: eventChecksum,
-    },
-    data: {
-      transaction: {
-        id: wompiTxId,
-        created_at: new Date().toISOString(),
-        amount_in_cents: attempt.amount_in_cents,
-        reference: attempt.reference,
-        currency: 'COP',
-        purpose: attempt.purpose || body.purpose || 'WALLET_RECHARGE',
-        net_professional_cop: attempt.net_professional_cop || body.net_professional_cop || null,
+  // PROTECCIÓN ANTI-DUPLICADO 3: Serializar llamadas concurrentes sobre la misma referencia o reserva
+  const lockKey = bookingCode ? `booking:${bookingCode}` : reference ? `ref:${reference}` : null;
+  if (lockKey && inFlightWompiPayments.has(lockKey)) {
+    return await inFlightWompiPayments.get(lockKey);
+  }
+
+  const execPromise = (async () => {
+    let attempt = paymentAttemptsMap.get(reference);
+    if (!attempt) {
+      const created = await createWompiSandboxTransaction(professionalId, {
+        amount_cop: Number(body.amount_cop || 10000),
         payment_method_type: paymentMethodType,
-        payment_method: {
-          type: paymentMethodType,
-          extra: {
-            method_label: evaluation.method_label,
-          },
-        },
-        status: evaluation.status,
-        status_message: evaluation.status_message,
+        purpose: body.purpose || (reference.startsWith('BF-SRV-') ? 'SERVICE_PAYMENT' : 'WALLET_RECHARGE'),
+        booking_code: bookingCode,
+        net_professional_cop: body.net_professional_cop || null,
+      });
+      attempt = paymentAttemptsMap.get(created.wompi_sandbox.reference);
+    }
+
+    const remoteRes = await postRealTransactionToWompiSandboxApi(
+      attempt,
+      paymentMethodType,
+      paymentDetails
+    );
+
+    // NUNCA inventar un ID falso ni aprobar silenciosamente si Wompi Sandbox rechazó o no recibió la transacción
+    if (!remoteRes?.ok && !body.allow_offline_sandbox_mock) {
+      const err = new Error(
+        `No se pudo registrar la transacción en Wompi Sandbox: ${remoteRes?.error || 'Error desconocido'}`
+      );
+      err.statusCode =
+        remoteRes?.httpStatus && remoteRes.httpStatus >= 400 ? remoteRes.httpStatus : 502;
+      err.code = 'WOMPI_SANDBOX_API_ERROR';
+      throw err;
+    }
+
+    const remoteWompiTx = remoteRes?.tx || null;
+    const evaluation = evaluateWompiSandboxPaymentOutcome(paymentMethodType, paymentDetails);
+    const resolvedStatus = remoteWompiTx?.status
+      ? String(remoteWompiTx.status).toUpperCase()
+      : evaluation.status;
+    const resolvedMessage = remoteWompiTx?.status_message || evaluation.status_message;
+    const wompiTxId = remoteWompiTx?.id || `mock-${Date.now()}`;
+    const timestamp = Math.floor(Date.now() / 1000);
+    const eventChecksum = computeWompiWebhookChecksum({
+      transactionId: wompiTxId,
+      status: resolvedStatus,
+      amountInCents: attempt.amount_in_cents,
+      timestamp,
+    });
+
+    const webhookPayload = {
+      event: 'transaction.updated',
+      timestamp,
+      environment: 'test',
+      signature: {
+        properties: ['transaction.id', 'transaction.status', 'transaction.amount_in_cents'],
+        checksum: eventChecksum,
       },
-    },
-  };
+      data: {
+        transaction: {
+          id: wompiTxId,
+          created_at: new Date().toISOString(),
+          amount_in_cents: attempt.amount_in_cents,
+          reference: attempt.reference,
+          currency: 'COP',
+          purpose: attempt.purpose || body.purpose || 'WALLET_RECHARGE',
+          booking_code: attempt.booking_code || bookingCode || null,
+          net_professional_cop: attempt.net_professional_cop || body.net_professional_cop || null,
+          payment_method_type: paymentMethodType,
+          payment_method: {
+            type: paymentMethodType,
+            extra: {
+              method_label: evaluation.method_label,
+            },
+          },
+          status: resolvedStatus,
+          status_message: resolvedMessage,
+        },
+      },
+    };
 
-  const webhookResult = await handleWompiSandboxWebhook(webhookPayload, eventChecksum);
+    const webhookResult = await handleWompiSandboxWebhook(webhookPayload, eventChecksum);
 
-  return {
-    ...webhookResult,
-    wompi_transaction_id: wompiTxId,
-    payment_method_type: paymentMethodType,
-    method_label: evaluation.method_label,
-    status_message: evaluation.status_message,
-    event_checksum: eventChecksum,
-    amount_cop: attempt.amount_cop,
-  };
+    const finalResponse = {
+      ...webhookResult,
+      wompi_transaction_id: wompiTxId,
+      payment_method_type: paymentMethodType,
+      method_label: evaluation.method_label,
+      status_message: resolvedMessage,
+      event_checksum: eventChecksum,
+      amount_cop: attempt.amount_cop,
+    };
+
+    if (bookingCode && resolvedStatus === 'APPROVED') {
+      approvedBookingPayments.set(bookingCode, finalResponse);
+    }
+
+    return finalResponse;
+  })();
+
+  if (lockKey) {
+    inFlightWompiPayments.set(lockKey, execPromise);
+  }
+  try {
+    return await execPromise;
+  } finally {
+    if (lockKey) {
+      inFlightWompiPayments.delete(lockKey);
+    }
+  }
 }
 
 /**
@@ -806,7 +996,45 @@ async function handleWompiSandboxWebhook(payload, headerChecksum = null) {
       throw err;
     }
 
-    const attempt = paymentAttemptsMap.get(reference);
+    let attempt = paymentAttemptsMap.get(reference);
+    if (!attempt) {
+      // Hidratar desde Supabase si el intento fue creado vía RPC o tras reinicio del servidor
+      try {
+        const dbRows = await supabaseRest('payment_attempts', {
+          method: 'GET',
+          query: `reference=eq.${encodeURIComponent(reference)}&select=*&limit=1`,
+        });
+        if (Array.isArray(dbRows) && dbRows[0]) {
+          attempt = {
+            ...dbRows[0],
+            amount_cop: Number(dbRows[0].amount_cop) || Math.round(amountInCents / 100),
+            amount_in_cents: Number(dbRows[0].amount_in_cents) || amountInCents,
+          };
+          paymentAttemptsMap.set(reference, attempt);
+        } else if (reference.startsWith('BF-SRV-')) {
+          const solRows = await supabaseRest('solicitudes_uber', {
+            method: 'GET',
+            query: `wompi_reference=eq.${encodeURIComponent(reference)}&select=*&limit=1`,
+          });
+          if (Array.isArray(solRows) && solRows[0]) {
+            const sol = solRows[0];
+            attempt = {
+              id: `sol-${sol.id}`,
+              professional_id: sol.profesional_id,
+              reference,
+              purpose: 'SERVICE_PAYMENT',
+              booking_code: sol.codigo_reserva,
+              amount_cop: Math.round(amountInCents / 100) || Number(sol.precio_total_cop) || 0,
+              amount_in_cents: amountInCents || Number(sol.precio_total_cop || 0) * 100,
+              net_professional_cop: Number(sol.ganancia_neta_profesional_cop) || null,
+              status: sol.pago_completado ? 'APPROVED' : 'PENDING',
+              webhook_verified: Boolean(sol.pago_completado),
+            };
+            paymentAttemptsMap.set(reference, attempt);
+          }
+        }
+      } catch (_e) {}
+    }
     if (!attempt) {
       const err = new Error(`La referencia ${reference} no existe en payment_attempts.`);
       err.statusCode = 404;
@@ -825,21 +1053,22 @@ async function handleWompiSandboxWebhook(payload, headerChecksum = null) {
       throw err;
     }
 
-    // Validar firma criptográfica del webhook
+    // Validar firma criptográfica obligatoria del webhook con WOMPI_EVENTS_SECRET
+    // Respeta dinámicamente `payload.signature.properties` (especificación oficial de Wompi)
+    // y compara de forma insensible a mayúsculas con timingSafeEqual
     const providedChecksum = headerChecksum || payload?.signature?.checksum;
-    if (providedChecksum && providedChecksum !== 'SANDBOX_AUTO_SIGN') {
-      const expectedChecksum = computeWompiWebhookChecksum({
-        transactionId: wompiTxId,
-        status,
-        amountInCents: amountInCents || attempt.amount_in_cents,
-        timestamp,
-      });
-      if (providedChecksum !== expectedChecksum) {
-        const err = new Error('Firma criptográfica del webhook de Wompi inválida.');
-        err.statusCode = 401;
-        err.code = 'INVALID_WEBHOOK_SIGNATURE';
-        throw err;
-      }
+    const expectedChecksum = computeWompiWebhookChecksum({
+      transactionId: wompiTxId,
+      status,
+      amountInCents: amountInCents || attempt.amount_in_cents,
+      timestamp,
+      payload,
+    });
+    if (!safeCompareHexChecksums(providedChecksum, expectedChecksum)) {
+      const err = new Error('Firma criptográfica del webhook de Wompi inválida o ausente.');
+      err.statusCode = 401;
+      err.code = 'INVALID_WEBHOOK_SIGNATURE';
+      throw err;
     }
 
     const wallet = getOrCreateProfessionalWallet(attempt.professional_id);
@@ -1068,11 +1297,25 @@ async function handleWompiSandboxWebhook(payload, headerChecksum = null) {
 
     attempt.status = status;
     attempt.wompi_transaction_id = wompiTxId;
-    attempt.webhook_verified = true;
+    attempt.webhook_verified = status !== 'PENDING';
     attempt.updated_at = new Date().toISOString();
     paymentAttemptsMap.set(reference, attempt);
 
     if (status !== 'APPROVED') {
+      try {
+        await supabaseRest('payment_attempts', {
+          method: 'PATCH',
+          query: `reference=eq.${encodeURIComponent(reference)}`,
+          body: {
+            status,
+            wompi_transaction_id: wompiTxId,
+            webhook_verified: status !== 'PENDING',
+            webhook_payload: payload,
+            updated_at: attempt.updated_at,
+          },
+        });
+      } catch (_e) {}
+
       const rejectedTx = {
         id: `wtx-${walletTransactionsList.length + 1}`,
         professional_id: attempt.professional_id,
@@ -1115,29 +1358,115 @@ async function handleWompiSandboxWebhook(payload, headerChecksum = null) {
       };
     }
 
-    // Si corresponde a un pago de servicio con tarjeta (no recarga prepago), NO acreditar el monto bruto del cliente
+    // Si corresponde a un pago de servicio digital (Pay-in Wompi Sandbox):
+    // 1) Marca la reserva como PAGADO y guarda wompi_transaction_id
+    // 2) Aplica la lógica de comisiones existente (10% plataforma / 90% neto profesional)
+    // 3) Acredita el neto al SALDO RETENIDO de forma idempotente (sin duplicar si el webhook se repite)
     const isServicePayment =
       String(txData.purpose || attempt.purpose || '').toUpperCase() === 'SERVICE_PAYMENT' ||
       reference.startsWith('BF-SRV-');
     if (isServicePayment) {
-      const paidCop = amountInCents > 0 ? Math.round(amountInCents / 100) : Math.round(Number(attempt.amount_cop) || 0);
+      const paidCop =
+        amountInCents > 0 ? Math.round(amountInCents / 100) : Math.round(Number(attempt.amount_cop) || 0);
       const netCop =
         Number(txData.net_professional_cop || attempt.net_professional_cop) > 0
           ? Math.round(Number(txData.net_professional_cop || attempt.net_professional_cop))
           : Math.round(paidCop * 0.9);
       const commission10Cop = Math.max(0, Math.round(paidCop - netCop));
-      return {
+      const bookingCode = String(attempt.booking_code || txData.booking_code || reference);
+      const retainedIdempKey = `service-retained-${reference}`;
+
+      if (processedIdempotencyKeys.has(retainedIdempKey)) {
+        return {
+          ...processedIdempotencyKeys.get(retainedIdempKey),
+          idempotente: true,
+          saldo_retenido_cop: wallet.saldo_retenido_cop || 0,
+          saldo_disponible_cop: wallet.saldo_disponible_cop,
+        };
+      }
+
+      const retainedBefore = Math.max(0, Number(wallet.saldo_retenido_cop) || 0);
+      const retainedAfter = retainedBefore + netCop;
+      wallet.saldo_retenido_cop = retainedAfter;
+      wallet.total_comisiones_pagadas_cop =
+        (Number(wallet.total_comisiones_pagadas_cop) || 0) + commission10Cop;
+      wallet.comisiones_ganadas_plataforma_cop =
+        (Number(wallet.comisiones_ganadas_plataforma_cop) || 0) + commission10Cop;
+      wallet.version = (wallet.version || 1) + 1;
+
+      const bookingRef = (db.reservas_solicitudes || []).find(
+        (b) => String(b.codigo_reserva) === String(bookingCode) || String(b.id) === String(bookingCode)
+      );
+      if (bookingRef) {
+        bookingRef.estado_pago = 'PAGADO';
+        bookingRef.pago_completado = true;
+        bookingRef.wompi_transaction_id = wompiTxId;
+        bookingRef.wompi_reference = reference;
+        bookingRef.monto_retenido_pro_cop = netCop;
+        bookingRef.saldo_liberado = false;
+      }
+
+      const retainedTx = {
+        id: `wtx-${walletTransactionsList.length + 1}`,
+        professional_id: attempt.professional_id,
+        payment_attempt_id: attempt.id,
+        booking_code: bookingCode,
+        type: 'SERVICE_PAYMENT_RETAINED',
+        tipo: 'pago_retenido_servicio',
+        amount_cop: netCop,
+        monto_cop: netCop,
+        sign: 1,
+        signo: 1,
+        balance_before_cop: retainedBefore,
+        balance_after_cop: retainedAfter,
+        status: 'APPROVED',
+        estado: 'APPROVED',
+        reference,
+        referencia: reference,
+        idempotency_key: retainedIdempKey,
+        description: `Pago servicio #${bookingCode} aprobado en Wompi Sandbox • Neto ${formatCOP(
+          netCop
+        )} COP acreditado a saldo retenido (Comisión 10%: ${formatCOP(commission10Cop)} COP)`,
+        created_at: new Date().toISOString(),
+      };
+      walletTransactionsList.unshift(retainedTx);
+      db.transacciones_billetera.unshift(retainedTx);
+
+      try {
+        await supabaseRest('rpc/acreditar_pago_servicio_retenido', {
+          method: 'POST',
+          body: {
+            p_booking_code: bookingCode,
+            p_profesional_id: Number(attempt.professional_id),
+            p_neto_profesional_cop: netCop,
+            p_comision_plataforma_cop: commission10Cop,
+            p_wompi_tx_id: wompiTxId,
+            p_wompi_reference: reference,
+          },
+        });
+      } catch (_e) {}
+
+      const servicePayResult = {
         exito: true,
         idempotente: false,
-        acreditado: false,
+        acreditado: true,
+        acreditado_en: 'saldo_retenido',
         purpose: 'SERVICE_PAYMENT',
         status: 'APPROVED',
+        estado_pago: 'PAGADO',
+        booking_code: bookingCode,
+        wompi_transaction_id: wompiTxId,
         reference,
         comision_app_10_cop: commission10Cop,
         monto_neto_profesional_cop: netCop,
+        saldo_retenido_cop: retainedAfter,
         saldo_disponible_cop: wallet.saldo_disponible_cop,
-        mensaje: 'Pago de servicio con tarjeta verificado por webhook (comisión 10% descontada y 90% neto controlado sin duplicar).',
+        movimiento: retainedTx,
+        mensaje:
+          'Pago aprobado en Wompi Sandbox. El monto neto (descontando comisión actual) se acreditó en saldo retenido hasta completar el servicio.',
       };
+      processedIdempotencyKeys.set(retainedIdempKey, servicePayResult);
+      return servicePayResult;
     }
 
     // Conversión exacta desde centavos de Wompi (dividir entre 100) para evitar sumas infladas
@@ -1182,14 +1511,28 @@ async function handleWompiSandboxWebhook(payload, headerChecksum = null) {
     db.transacciones_billetera.unshift(approvedTx);
 
     try {
-      await supabaseRest('rpc/fn_process_wompi_webhook_recharge', {
+      await supabaseRest('rpc/conciliar_transaccion_wompi', {
         method: 'POST',
         body: {
+          p_professional_id: Number(attempt.professional_id),
           p_reference: reference,
-          p_wompi_tx_id: wompiTxId,
+          p_amount_cop: exactCreditCop,
           p_status: 'APPROVED',
-          p_webhook_payload: payload,
+          p_wompi_tx_id: wompiTxId,
+          p_payment_method_type: attempt.payment_method_type || 'CARD',
+          p_purpose: 'WALLET_RECHARGE',
+          p_method_label: methodLabel,
         },
+      }).catch(async () => {
+        await supabaseRest('rpc/fn_process_wompi_webhook_recharge', {
+          method: 'POST',
+          body: {
+            p_reference: reference,
+            p_wompi_tx_id: wompiTxId,
+            p_status: 'APPROVED',
+            p_webhook_payload: payload,
+          },
+        });
       });
     } catch (_e) {}
 
@@ -1412,10 +1755,973 @@ async function refundStage1CommissionOnCancel({ bookingCode, professionalId }) {
   });
 }
 
+async function confirmAdminWompiRechargeVoid(professionalId, { reference, wompi_transaction_id = null }) {
+  const cleanRef = String(reference || '').trim();
+  const attempt = paymentAttemptsMap.get(cleanRef);
+  if (!attempt) {
+    const err = new Error(`No se encontró ninguna recarga con la referencia ${cleanRef}.`);
+    err.statusCode = 404;
+    throw err;
+  }
+  const txId = wompi_transaction_id || attempt.wompi_transaction_id || `11004-void-${Date.now()}`;
+  const timestamp = Math.floor(Date.now() / 1000);
+  const checksum = computeWompiWebhookChecksum({
+    transactionId: txId,
+    status: 'VOIDED',
+    amountInCents: attempt.amount_in_cents,
+    timestamp,
+  });
+
+  const payload = {
+    event: 'transaction.updated',
+    timestamp,
+    signature: { checksum },
+    data: {
+      transaction: {
+        id: txId,
+        reference: cleanRef,
+        professional_id: professionalId || attempt.professional_id,
+        amount_in_cents: attempt.amount_in_cents,
+        currency: 'COP',
+        status: 'VOIDED',
+        payment_method_type: attempt.payment_method_type || 'CARD',
+      },
+    },
+  };
+  return handleWompiSandboxWebhook(payload, checksum);
+}
+
+// ============================================================================
+// GESTIÓN REAL DE RETIROS DEL PROFESIONAL (PENDIENTE -> PROCESADO / RECHAZADO)
+// ============================================================================
+async function syncWalletBalanceFromSupabaseIfPresent(professionalId) {
+  const wallet = getOrCreateProfessionalWallet(professionalId);
+  try {
+    const rows = await supabaseRest('billetera_profesional', {
+      method: 'GET',
+      query: `profesional_id=eq.${encodeURIComponent(professionalId)}&select=*&limit=1`,
+    });
+    if (Array.isArray(rows) && rows[0]) {
+      wallet.saldo_disponible_cop = Math.max(0, Number(rows[0].saldo_disponible_cop) || 0);
+      wallet.saldo_retenido_cop = Math.max(
+        0,
+        Number(rows[0].saldo_retenido_cop ?? wallet.saldo_retenido_cop) || 0
+      );
+      wallet.prepaid_balance_cop = wallet.saldo_disponible_cop;
+      wallet.total_recargado_cop = Number(rows[0].total_recargado_cop) || wallet.total_recargado_cop;
+      wallet.total_comisiones_pagadas_cop =
+        Number(rows[0].total_comisiones_pagadas_cop) || wallet.total_comisiones_pagadas_cop;
+    }
+  } catch (_e) {}
+  return wallet;
+}
+
+async function listProfessionalWithdrawals(professionalId) {
+  try {
+    const rows = await supabaseRest('retiros_profesional', {
+      method: 'GET',
+      query: `profesional_id=eq.${encodeURIComponent(professionalId)}&select=*&order=created_at.desc&limit=30`,
+    });
+    if (Array.isArray(rows)) {
+      return { exito: true, retiros: rows };
+    }
+  } catch (_e) {}
+
+  const localRows = (db.retiros_profesional || []).filter(
+    (r) => String(r.profesional_id) === String(professionalId)
+  );
+  return { exito: true, retiros: localRows };
+}
+
+async function requestProfessionalWithdrawal(
+  professionalId,
+  {
+    monto_cop,
+    metodo_retiro_id = null,
+    marca_tarjeta = 'Mastercard',
+    ultimos_4 = '0000',
+    etiqueta_destino = 'Cuenta registrada',
+  } = {}
+) {
+  return runWithFinancialLock(async () => {
+    const monto = Math.round(Number(monto_cop));
+    if (!Number.isFinite(monto) || !Number.isInteger(monto) || monto < 10000) {
+      const err = new Error('El monto mínimo para solicitar un retiro es $10.000 COP.');
+      err.statusCode = 400;
+      err.code = 'INVALID_WITHDRAWAL_AMOUNT';
+      throw err;
+    }
+
+    const wallet = await syncWalletBalanceFromSupabaseIfPresent(professionalId);
+    const balanceBefore = Math.max(0, Number(wallet.saldo_disponible_cop) || 0);
+
+    if (monto > balanceBefore) {
+      const err = new Error(
+        `Saldo insuficiente para retiro. Disponible: ${formatCOP(
+          balanceBefore
+        )} COP, solicitado: ${formatCOP(monto)} COP.`
+      );
+      err.statusCode = 400;
+      err.code = 'INSUFFICIENT_BALANCE_FOR_WITHDRAWAL';
+      throw err;
+    }
+
+    const balanceAfter = balanceBefore - monto;
+    wallet.saldo_disponible_cop = balanceAfter;
+    wallet.prepaid_balance_cop = balanceAfter;
+    wallet.version = (wallet.version || 1) + 1;
+
+    const referencia = `RET-${Date.now()}-${crypto.randomInt(1000, 9999)}`;
+    const nowIso = new Date().toISOString();
+
+    const retiroRow = {
+      id: (db.retiros_profesional?.length || 0) + 1,
+      profesional_id: Number(professionalId) || professionalId,
+      metodo_retiro_id: metodo_retiro_id || null,
+      marca_tarjeta: String(marca_tarjeta || 'Mastercard'),
+      ultimos_4: String(ultimos_4 || '0000').slice(-4),
+      monto_cop: monto,
+      estado: 'PENDIENTE',
+      referencia,
+      created_at: nowIso,
+    };
+
+    if (!Array.isArray(db.retiros_profesional)) db.retiros_profesional = [];
+    db.retiros_profesional.unshift(retiroRow);
+
+    const txRecord = {
+      id: `wtx-${walletTransactionsList.length + 1}`,
+      professional_id: professionalId,
+      booking_code: null,
+      type: 'WITHDRAWAL_REQUEST',
+      tipo: 'retiro',
+      amount_cop: monto,
+      monto_cop: monto,
+      sign: -1,
+      signo: -1,
+      balance_before_cop: balanceBefore,
+      saldo_anterior_cop: balanceBefore,
+      balance_after_cop: balanceAfter,
+      saldo_posterior_cop: balanceAfter,
+      status: 'PENDING',
+      estado: 'PENDING',
+      reference: referencia,
+      referencia,
+      idempotency_key: `withdrawal-${referencia}`,
+      metodo_pago: etiqueta_destino,
+      description: `Solicitud de retiro a ${etiqueta_destino} (Estado: PENDIENTE)`,
+      descripcion: `Solicitud de retiro a ${etiqueta_destino} (Estado: PENDIENTE)`,
+      created_at: nowIso,
+    };
+
+    walletTransactionsList.unshift(txRecord);
+    db.transacciones_billetera.unshift(txRecord);
+
+    try {
+      const savedRetiro = await supabaseRest('retiros_profesional', {
+        method: 'POST',
+        single: true,
+        body: {
+          profesional_id: Number(professionalId),
+          ...(metodo_retiro_id ? { metodo_retiro_id: Number(metodo_retiro_id) } : {}),
+          marca_tarjeta: retiroRow.marca_tarjeta,
+          ultimos_4: retiroRow.ultimos_4,
+          monto_cop: monto,
+          estado: 'PENDIENTE',
+          referencia,
+        },
+      });
+      if (savedRetiro?.id) retiroRow.id = savedRetiro.id;
+
+      await supabaseRest('billetera_profesional', {
+        method: 'PATCH',
+        query: `profesional_id=eq.${encodeURIComponent(professionalId)}`,
+        body: {
+          saldo_disponible_cop: balanceAfter,
+          updated_at: nowIso,
+        },
+      });
+
+      await supabaseRest('transacciones_billetera', {
+        method: 'POST',
+        body: {
+          profesional_id: Number(professionalId),
+          tipo: 'retiro',
+          monto_cop: monto,
+          signo: -1,
+          saldo_anterior_cop: balanceBefore,
+          saldo_posterior_cop: balanceAfter,
+          metodo_pago: etiqueta_destino,
+          referencia,
+          idempotency_key: `withdrawal-${referencia}`,
+          estado: 'PENDING',
+          descripcion: txRecord.descripcion,
+        },
+      }).catch(async () => {
+        await supabaseRest('transacciones_billetera', {
+          method: 'POST',
+          body: {
+            profesional_id: Number(professionalId),
+            tipo: 'ajuste_administrativo',
+            monto_cop: monto,
+            signo: -1,
+            saldo_anterior_cop: balanceBefore,
+            saldo_posterior_cop: balanceAfter,
+            metodo_pago: etiqueta_destino,
+            referencia,
+            idempotency_key: `withdrawal-${referencia}`,
+            estado: 'PENDING',
+            descripcion: txRecord.descripcion,
+          },
+        });
+      });
+    } catch (_e) {}
+
+    await dispatchTargetedNotification({
+      recipientUserId: professionalId,
+      roleTarget: 'profesional',
+      title: 'Solicitud de retiro en revisión',
+      body: `Tu solicitud de retiro ${referencia} por ${formatCOP(
+        monto
+      )} COP fue registrada en estado PENDIENTE de dispersión bancaria.`,
+      type: 'PRO_COMMISSION_DEDUCTED',
+      entityType: 'WALLET',
+      entityId: referencia,
+      dedupKey: `notif-withdrawal-${referencia}`,
+    }).catch(() => {});
+
+    return {
+      exito: true,
+      retiro: retiroRow,
+      saldo_anterior_cop: balanceBefore,
+      nuevo_saldo_cop: balanceAfter,
+      movimiento: txRecord,
+      mensaje:
+        'Solicitud de retiro registrada en estado PENDIENTE. El saldo fue reservado para dispersión.',
+    };
+  });
+}
+
+async function resolveProfessionalWithdrawalByAdmin(
+  retiroIdOrRef,
+  { nuevo_estado = 'PROCESADO', observacion = '' } = {}
+) {
+  return runWithFinancialLock(async () => {
+    const targetStatus = String(nuevo_estado || '').toUpperCase();
+    if (!['PROCESADO', 'RECHAZADO'].includes(targetStatus)) {
+      const err = new Error('El nuevo estado del retiro debe ser PROCESADO o RECHAZADO.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    let retiro =
+      (db.retiros_profesional || []).find(
+        (r) => String(r.id) === String(retiroIdOrRef) || String(r.referencia) === String(retiroIdOrRef)
+      ) || null;
+
+    if (!retiro) {
+      try {
+        const isNum = /^\d+$/.test(String(retiroIdOrRef));
+        const q = isNum
+          ? `id=eq.${encodeURIComponent(retiroIdOrRef)}&select=*&limit=1`
+          : `referencia=eq.${encodeURIComponent(retiroIdOrRef)}&select=*&limit=1`;
+        const rows = await supabaseRest('retiros_profesional', { method: 'GET', query: q });
+        if (Array.isArray(rows) && rows[0]) {
+          retiro = rows[0];
+          if (!Array.isArray(db.retiros_profesional)) db.retiros_profesional = [];
+          db.retiros_profesional.push(retiro);
+        }
+      } catch (_e) {}
+    }
+
+    if (!retiro) {
+      const err = new Error('Solicitud de retiro no encontrada.');
+      err.statusCode = 404;
+      throw err;
+    }
+
+    if (retiro.estado !== 'PENDIENTE') {
+      return {
+        exito: true,
+        idempotente: true,
+        retiro,
+        mensaje: `El retiro ${retiro.referencia} ya había sido resuelto previamente (${retiro.estado}).`,
+      };
+    }
+
+    retiro.estado = targetStatus;
+    const proId = retiro.profesional_id;
+    const monto = Math.round(Number(retiro.monto_cop) || 0);
+    const wallet = await syncWalletBalanceFromSupabaseIfPresent(proId);
+    let balanceAfter = wallet.saldo_disponible_cop;
+    let refundTx = null;
+
+    if (targetStatus === 'PROCESADO') {
+      const localTx = walletTransactionsList.find((t) => t.reference === retiro.referencia);
+      if (localTx) {
+        localTx.status = 'APPROVED';
+        localTx.estado = 'APPROVED';
+        localTx.description = `Retiro dispersado (${retiro.referencia})${observacion ? ` • ${observacion}` : ''}`;
+        localTx.descripcion = localTx.description;
+      }
+
+      try {
+        await supabaseRest('retiros_profesional', {
+          method: 'PATCH',
+          query: `referencia=eq.${encodeURIComponent(retiro.referencia)}`,
+          body: { estado: 'PROCESADO' },
+        });
+        await supabaseRest('transacciones_billetera', {
+          method: 'PATCH',
+          query: `referencia=eq.${encodeURIComponent(retiro.referencia)}`,
+          body: {
+            estado: 'APPROVED',
+            descripcion: `Retiro dispersado (${retiro.referencia})${observacion ? ` • ${observacion}` : ''}`,
+          },
+        });
+      } catch (_e) {}
+
+      await dispatchTargetedNotification({
+        recipientUserId: proId,
+        roleTarget: 'profesional',
+        title: 'Retiro procesado exitosamente',
+        body: `Tu retiro ${retiro.referencia} por ${formatCOP(monto)} COP fue marcado como PROCESADO.`,
+        type: 'PRO_RECHARGE_APPROVED',
+        entityType: 'WALLET',
+        entityId: retiro.referencia,
+      }).catch(() => {});
+    } else {
+      // RECHAZADO -> Reembolsar saldo íntegramente e idempotentemente
+      const balanceBefore = wallet.saldo_disponible_cop;
+      balanceAfter = balanceBefore + monto;
+      wallet.saldo_disponible_cop = balanceAfter;
+      wallet.prepaid_balance_cop = balanceAfter;
+
+      const localTx = walletTransactionsList.find((t) => t.reference === retiro.referencia);
+      if (localTx) {
+        localTx.status = 'REJECTED';
+        localTx.estado = 'REJECTED';
+      }
+
+      const refundRef = `REFUND-${retiro.referencia}`;
+      const refundIdemp = `withdrawal-refund-${retiro.referencia}`;
+      const refundDesc = `Reembolso por retiro rechazado (${retiro.referencia})${
+        observacion ? ` • Motivo: ${observacion}` : ''
+      }`;
+
+      refundTx = {
+        id: `wtx-${walletTransactionsList.length + 1}`,
+        professional_id: proId,
+        booking_code: null,
+        type: 'WITHDRAWAL_REFUND',
+        tipo: 'reembolso_retiro',
+        amount_cop: monto,
+        monto_cop: monto,
+        sign: 1,
+        signo: 1,
+        balance_before_cop: balanceBefore,
+        saldo_anterior_cop: balanceBefore,
+        balance_after_cop: balanceAfter,
+        saldo_posterior_cop: balanceAfter,
+        status: 'APPROVED',
+        estado: 'APPROVED',
+        reference: refundRef,
+        referencia: refundRef,
+        idempotency_key: refundIdemp,
+        description: refundDesc,
+        descripcion: refundDesc,
+        created_at: new Date().toISOString(),
+      };
+      walletTransactionsList.unshift(refundTx);
+      db.transacciones_billetera.unshift(refundTx);
+
+      try {
+        await supabaseRest('retiros_profesional', {
+          method: 'PATCH',
+          query: `referencia=eq.${encodeURIComponent(retiro.referencia)}`,
+          body: { estado: 'RECHAZADO' },
+        });
+        await supabaseRest('billetera_profesional', {
+          method: 'PATCH',
+          query: `profesional_id=eq.${encodeURIComponent(proId)}`,
+          body: {
+            saldo_disponible_cop: balanceAfter,
+            updated_at: new Date().toISOString(),
+          },
+        });
+        await supabaseRest('transacciones_billetera', {
+          method: 'PATCH',
+          query: `referencia=eq.${encodeURIComponent(retiro.referencia)}`,
+          body: { estado: 'REJECTED' },
+        });
+        await supabaseRest('transacciones_billetera', {
+          method: 'POST',
+          body: {
+            profesional_id: Number(proId),
+            tipo: 'reembolso_retiro',
+            monto_cop: monto,
+            signo: 1,
+            saldo_anterior_cop: balanceBefore,
+            saldo_posterior_cop: balanceAfter,
+            metodo_pago: 'REEMBOLSO_RETIRO',
+            referencia: refundRef,
+            idempotency_key: refundIdemp,
+            estado: 'APPROVED',
+            descripcion: refundDesc,
+          },
+        }).catch(async () => {
+          await supabaseRest('transacciones_billetera', {
+            method: 'POST',
+            body: {
+              profesional_id: Number(proId),
+              tipo: 'ajuste_administrativo',
+              monto_cop: monto,
+              signo: 1,
+              saldo_anterior_cop: balanceBefore,
+              saldo_posterior_cop: balanceAfter,
+              metodo_pago: 'REEMBOLSO_RETIRO',
+              referencia: refundRef,
+              idempotency_key: refundIdemp,
+              estado: 'APPROVED',
+              descripcion: refundDesc,
+            },
+          });
+        });
+      } catch (_e) {}
+
+      await dispatchTargetedNotification({
+        recipientUserId: proId,
+        roleTarget: 'profesional',
+        title: 'Retiro rechazado y saldo reembolsado',
+        body: `Tu solicitud ${retiro.referencia} fue rechazada${
+          observacion ? ` (${observacion})` : ''
+        }. Reembolsamos ${formatCOP(monto)} COP a tu saldo disponible.`,
+        type: 'PRO_RECHARGE_REJECTED',
+        entityType: 'WALLET',
+        entityId: retiro.referencia,
+      }).catch(() => {});
+    }
+
+    return {
+      exito: true,
+      idempotente: false,
+      retiro,
+      saldo_disponible_cop: balanceAfter,
+      movimiento_reembolso: refundTx,
+    };
+  });
+}
+
+// =============================================================================
+// PUENTE CONTABLE (LEDGER): LIBERACIÓN ATÓMICA + MEDIOS DE RETIRO + PAYOUT SIMULADO
+// =============================================================================
+
+/**
+ * Mueve atómicamente el monto neto de `saldo_retenido_cop` -> `saldo_disponible_cop`
+ * cuando el servicio pasa a estado `COMPLETADO` / `finalizada`. Idempotente por `bookingCode`.
+ */
+async function releaseRetainedBalanceOnServiceComplete({
+  bookingCode,
+  professionalId,
+  netAmountCop = null,
+}) {
+  return runWithFinancialLock(async () => {
+    const code = String(bookingCode || '').trim();
+    if (!code || !professionalId) {
+      const err = new Error('bookingCode y professionalId son obligatorios para liberar saldo.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const releaseKey = `service-release-${code}`;
+    const wallet = getOrCreateProfessionalWallet(professionalId);
+
+    if (processedIdempotencyKeys.has(releaseKey)) {
+      return {
+        ...processedIdempotencyKeys.get(releaseKey),
+        idempotente: true,
+        saldo_retenido_cop: wallet.saldo_retenido_cop || 0,
+        saldo_disponible_cop: wallet.saldo_disponible_cop,
+      };
+    }
+
+    const bookingRef = (db.reservas_solicitudes || []).find(
+      (b) => String(b.codigo_reserva) === code || String(b.id) === code
+    );
+    const amountToRelease = Math.max(
+      0,
+      Math.round(
+        Number(
+          netAmountCop ??
+            bookingRef?.monto_retenido_pro_cop ??
+            bookingRef?.ganancia_neta_profesional_cop ??
+            0
+        ) || 0
+      )
+    );
+
+    if (amountToRelease <= 0) {
+      const err = new Error('No existe un monto neto retenido válido para liberar en este servicio.');
+      err.statusCode = 400;
+      err.code = 'NO_RETAINED_AMOUNT_TO_RELEASE';
+      throw err;
+    }
+
+    const retainedBefore = Math.max(0, Number(wallet.saldo_retenido_cop) || 0);
+    const availableBefore = Math.max(0, Number(wallet.saldo_disponible_cop) || 0);
+    const effectiveRelease = Math.min(amountToRelease, retainedBefore > 0 ? retainedBefore : amountToRelease);
+    const retainedAfter = Math.max(0, retainedBefore - effectiveRelease);
+    const availableAfter = availableBefore + effectiveRelease;
+
+    wallet.saldo_retenido_cop = retainedAfter;
+    wallet.saldo_disponible_cop = availableAfter;
+    wallet.prepaid_balance_cop = availableAfter;
+    wallet.version = (wallet.version || 1) + 1;
+
+    if (bookingRef) {
+      bookingRef.estado = 'finalizada';
+      bookingRef.estado_servicio = 'COMPLETADO';
+      bookingRef.saldo_liberado = true;
+    }
+
+    const releaseTx = {
+      id: `wtx-${walletTransactionsList.length + 1}`,
+      professional_id: professionalId,
+      booking_code: code,
+      type: 'SERVICE_BALANCE_RELEASED',
+      tipo: 'liberacion_saldo_servicio',
+      amount_cop: effectiveRelease,
+      monto_cop: effectiveRelease,
+      sign: 1,
+      signo: 1,
+      balance_before_cop: availableBefore,
+      balance_after_cop: availableAfter,
+      status: 'APPROVED',
+      estado: 'APPROVED',
+      reference: `REL-${code}`,
+      referencia: `REL-${code}`,
+      idempotency_key: releaseKey,
+      description: `Saldo liberado a disponible tras completar servicio #${code} (+${formatCOP(
+        effectiveRelease
+      )} COP)`,
+      created_at: new Date().toISOString(),
+    };
+    walletTransactionsList.unshift(releaseTx);
+    db.transacciones_billetera.unshift(releaseTx);
+
+    try {
+      await supabaseRest('rpc/liberar_saldo_retenido_servicio', {
+        method: 'POST',
+        body: {
+          p_booking_code: code,
+          p_profesional_id: Number(professionalId),
+          p_monto_neto_cop: effectiveRelease,
+        },
+      });
+    } catch (_e) {}
+
+    await dispatchTargetedNotification({
+      recipientUserId: professionalId,
+      roleTarget: 'profesional',
+      title: 'Saldo disponible para retiro',
+      body: `Tu servicio #${code} se completó. Se liberaron ${formatCOP(
+        effectiveRelease
+      )} COP de tu saldo retenido a tu saldo disponible.`,
+      type: 'PRO_RECHARGE_APPROVED',
+      entityType: 'WALLET',
+      entityId: `REL-${code}`,
+      dedupKey: `notif-release-${code}`,
+    }).catch(() => {});
+
+    const result = {
+      exito: true,
+      idempotente: false,
+      booking_code: code,
+      estado_servicio: 'COMPLETADO',
+      monto_liberado_cop: effectiveRelease,
+      saldo_retenido_cop: retainedAfter,
+      saldo_disponible_cop: availableAfter,
+      movimiento: releaseTx,
+    };
+    processedIdempotencyKeys.set(releaseKey, result);
+    return result;
+  });
+}
+
+const VALID_PAYOUT_ACCOUNT_TYPES = ['CUENTA_BANCARIA', 'NEQUI', 'DAVIPLATA', 'BRE_B'];
+
+async function listProfessionalPayoutAccounts(professionalId) {
+  try {
+    const rows = await supabaseRest('medios_retiro_profesional', {
+      method: 'GET',
+      query: `profesional_id=eq.${encodeURIComponent(
+        professionalId
+      )}&select=*&order=es_principal.desc,updated_at.desc`,
+    });
+    if (Array.isArray(rows) && rows.length > 0) {
+      return { exito: true, medios_retiro: rows };
+    }
+  } catch (_e) {}
+
+  const localList = (db.medios_retiro_profesional || []).filter(
+    (m) => String(m.profesional_id) === String(professionalId)
+  );
+  return { exito: true, medios_retiro: localList };
+}
+
+async function saveProfessionalPayoutAccount(professionalId, payload = {}) {
+  const tipoMedio = String(payload.tipo_medio || '').trim().toUpperCase();
+  if (!VALID_PAYOUT_ACCOUNT_TYPES.includes(tipoMedio)) {
+    const err = new Error(
+      `Tipo de medio de retiro inválido. Usa uno de: ${VALID_PAYOUT_ACCOUNT_TYPES.join(', ')}.`
+    );
+    err.statusCode = 400;
+    err.code = 'INVALID_PAYOUT_ACCOUNT_TYPE';
+    throw err;
+  }
+
+  const entidad = String(
+    payload.entidad ||
+      (tipoMedio === 'NEQUI'
+        ? 'Nequi'
+        : tipoMedio === 'DAVIPLATA'
+        ? 'DaviPlata'
+        : tipoMedio === 'BRE_B'
+        ? 'Llave Bre-B'
+        : '')
+  ).trim();
+  const numeroCuenta = String(payload.numero_cuenta_o_llave || '').trim();
+  const titular = String(payload.titular || '').trim();
+
+  if (!entidad || !numeroCuenta || !titular) {
+    const err = new Error(
+      'Debes completar entidad, número de cuenta o llave (Nequi/DaviPlata/Bre-B) y nombre del titular.'
+    );
+    err.statusCode = 400;
+    err.code = 'INCOMPLETE_PAYOUT_ACCOUNT';
+    throw err;
+  }
+
+  const nowIso = new Date().toISOString();
+  const accountRecord = {
+    id: (db.medios_retiro_profesional?.length || 0) + 1,
+    profesional_id: Number(professionalId) || professionalId,
+    tipo_medio: tipoMedio,
+    entidad,
+    tipo_cuenta: payload.tipo_cuenta ? String(payload.tipo_cuenta).trim() : null,
+    numero_cuenta_o_llave: numeroCuenta,
+    titular,
+    tipo_documento: String(payload.tipo_documento || 'CC').trim().toUpperCase(),
+    numero_documento: payload.numero_documento ? String(payload.numero_documento).trim() : null,
+    es_principal: true,
+    created_at: nowIso,
+    updated_at: nowIso,
+  };
+
+  if (!Array.isArray(db.medios_retiro_profesional)) db.medios_retiro_profesional = [];
+  db.medios_retiro_profesional.forEach((m) => {
+    if (String(m.profesional_id) === String(professionalId)) {
+      m.es_principal = false;
+    }
+  });
+  db.medios_retiro_profesional.unshift(accountRecord);
+
+  try {
+    await supabaseRest('medios_retiro_profesional', {
+      method: 'PATCH',
+      query: `profesional_id=eq.${encodeURIComponent(professionalId)}`,
+      body: { es_principal: false },
+    }).catch(() => {});
+
+    const saved = await supabaseRest('medios_retiro_profesional', {
+      method: 'POST',
+      single: true,
+      body: {
+        profesional_id: Number(professionalId),
+        tipo_medio: accountRecord.tipo_medio,
+        entidad: accountRecord.entidad,
+        tipo_cuenta: accountRecord.tipo_cuenta,
+        numero_cuenta_o_llave: accountRecord.numero_cuenta_o_llave,
+        titular: accountRecord.titular,
+        tipo_documento: accountRecord.tipo_documento,
+        numero_documento: accountRecord.numero_documento,
+        es_principal: true,
+      },
+    });
+    if (saved?.id) accountRecord.id = saved.id;
+  } catch (_e) {}
+
+  return {
+    exito: true,
+    medio_retiro: accountRecord,
+    mensaje: 'Medio de retiro vinculado correctamente.',
+  };
+}
+
+/**
+ * Solicitud y procesamiento de retiro mediante Simulador Interno (Pay-out Mock desacoplado):
+ * 1) Valida medio de retiro vinculado (cuenta bancaria, Nequi, DaviPlata o llave Bre-B)
+ * 2) Bloqueo atómico (`runWithFinancialLock` + RPC `FOR UPDATE`): valida monto > 0 y <= saldo_disponible
+ * 3) Descuenta saldo_disponible y crea retiro en estado `EN_PROCESO` con `SIM-PAYOUT-...`
+ * 4) Ejecuta `MockPayoutProvider`:
+ *    - `APROBADO`: confirma desembolso y mantiene descuento
+ *    - `FALLIDO` (force_fail o monto $11.111 en dev): marca FALLIDO y reintegra automáticamente al saldo_disponible
+ */
+async function requestSimulatedProfessionalPayout(professionalId, payload = {}) {
+  const provider = getActivePayoutProvider();
+
+  // FASE A: Validación, bloqueo atómico y débito inmediato en estado EN_PROCESO
+  const reserved = await runWithFinancialLock(async () => {
+    const monto = Math.round(Number(payload.monto_cop ?? payload.monto));
+    const minAmount = payload.allow_small_test_amount ? 1000 : 10000;
+    if (!Number.isFinite(monto) || !Number.isInteger(monto) || monto <= 0 || monto < minAmount) {
+      const err = new Error(
+        `El monto a retirar debe ser un entero mayor o igual a ${formatCOP(minAmount)} COP.`
+      );
+      err.statusCode = 400;
+      err.code = 'INVALID_WITHDRAWAL_AMOUNT';
+      throw err;
+    }
+
+    // Verificar medio de retiro vinculado (cuenta bancaria, Nequi, DaviPlata o llave Bre-B)
+    let destinoTipo = payload.destino_tipo ? String(payload.destino_tipo).toUpperCase() : null;
+    let destinoDetalle = payload.destino_detalle ? String(payload.destino_detalle).trim() : null;
+
+    if (!destinoTipo || !destinoDetalle) {
+      const accountsRes = await listProfessionalPayoutAccounts(professionalId);
+      const principal = (accountsRes.medios_retiro || [])[0] || null;
+      if (!principal) {
+        const err = new Error(
+          'Debes vincular primero un medio de retiro (Cuenta bancaria, Nequi, DaviPlata o llave Bre-B).'
+        );
+        err.statusCode = 400;
+        err.code = 'NO_PAYOUT_ACCOUNT_LINKED';
+        throw err;
+      }
+      destinoTipo = principal.tipo_medio;
+      destinoDetalle = `${principal.entidad} • ${principal.numero_cuenta_o_llave} (${principal.titular})`;
+    }
+
+    const wallet = await syncWalletBalanceFromSupabaseIfPresent(professionalId);
+    const balanceBefore = Math.max(0, Number(wallet.saldo_disponible_cop) || 0);
+
+    if (monto > balanceBefore) {
+      const err = new Error(
+        `Fondos insuficientes para retiro. Saldo disponible: ${formatCOP(
+          balanceBefore
+        )} COP, solicitado: ${formatCOP(monto)} COP.`
+      );
+      err.statusCode = 400;
+      err.code = 'INSUFFICIENT_BALANCE_FOR_WITHDRAWAL';
+      throw err;
+    }
+
+    const balanceAfterDebit = balanceBefore - monto;
+    wallet.saldo_disponible_cop = balanceAfterDebit;
+    wallet.prepaid_balance_cop = balanceAfterDebit;
+    wallet.version = (wallet.version || 1) + 1;
+
+    const referenciaSimulada = provider.generateReference();
+    const nowIso = new Date().toISOString();
+
+    const retiroRow = {
+      id: (db.retiros_profesional?.length || 0) + 1,
+      profesional_id: Number(professionalId) || professionalId,
+      monto_cop: monto,
+      estado: 'EN_PROCESO',
+      referencia: referenciaSimulada,
+      referencia_simulada: referenciaSimulada,
+      destino_tipo: destinoTipo,
+      destino_detalle: destinoDetalle,
+      marca_tarjeta: destinoTipo,
+      ultimos_4: destinoDetalle.replace(/\D/g, '').slice(-4) || '0000',
+      motivo_fallo: null,
+      proveedor_payout: provider.providerName,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    if (!Array.isArray(db.retiros_profesional)) db.retiros_profesional = [];
+    db.retiros_profesional.unshift(retiroRow);
+
+    const txDebit = {
+      id: `wtx-${walletTransactionsList.length + 1}`,
+      professional_id: professionalId,
+      booking_code: null,
+      type: 'PAYOUT_DEBIT',
+      tipo: 'retiro',
+      amount_cop: monto,
+      monto_cop: monto,
+      sign: -1,
+      signo: -1,
+      balance_before_cop: balanceBefore,
+      balance_after_cop: balanceAfterDebit,
+      status: 'PENDING',
+      estado: 'PENDING',
+      reference: referenciaSimulada,
+      referencia: referenciaSimulada,
+      idempotency_key: `sim-payout-${referenciaSimulada}`,
+      metodo_pago: `${destinoTipo} • ${destinoDetalle}`,
+      description: `Retiro en proceso (${referenciaSimulada}) hacia ${destinoDetalle}`,
+      created_at: nowIso,
+    };
+    walletTransactionsList.unshift(txDebit);
+    db.transacciones_billetera.unshift(txDebit);
+
+    try {
+      await supabaseRest('rpc/solicitar_retiro_simulado', {
+        method: 'POST',
+        body: {
+          p_profesional_id: Number(professionalId),
+          p_monto_cop: monto,
+          p_destino_tipo: destinoTipo,
+          p_destino_detalle: destinoDetalle,
+          p_referencia_simulada: referenciaSimulada,
+        },
+      });
+    } catch (_e) {}
+
+    return {
+      retiroRow,
+      txDebit,
+      monto,
+      destinoTipo,
+      destinoDetalle,
+      referenciaSimulada,
+      balanceBefore,
+      balanceAfterDebit,
+    };
+  });
+
+  // FASE B: Ejecución del simulador de desembolso (fuera del lock si tiene retardo para no bloquear otras consultas)
+  const simResult = await provider.executePayout({
+    reference: reserved.referenciaSimulada,
+    professionalId,
+    amountCop: reserved.monto,
+    destinationType: reserved.destinoTipo,
+    destinationDetail: reserved.destinoDetalle,
+    forceFail: Boolean(payload.force_fail || payload.simular_fallo),
+    failReason: payload.fail_reason || null,
+    delayMs: Number(payload.delay_ms ?? process.env.MOCK_PAYOUT_DELAY_MS ?? 0),
+  });
+
+  // FASE C: Finalización atómica (APROBADO mantiene descuento; FALLIDO reintegra automáticamente)
+  return runWithFinancialLock(async () => {
+    const wallet = getOrCreateProfessionalWallet(professionalId);
+    const retiroRow = reserved.retiroRow;
+    retiroRow.estado = simResult.status;
+    retiroRow.motivo_fallo = simResult.motivo_fallo || null;
+    retiroRow.updated_at = simResult.processed_at;
+
+    let refundTx = null;
+
+    if (simResult.status === 'APROBADO') {
+      reserved.txDebit.status = 'APPROVED';
+      reserved.txDebit.estado = 'APPROVED';
+      reserved.txDebit.description = `Retiro aprobado (${reserved.referenciaSimulada}) hacia ${reserved.destinoDetalle}`;
+
+      try {
+        await supabaseRest('rpc/finalizar_retiro_simulado', {
+          method: 'POST',
+          body: {
+            p_referencia_simulada: reserved.referenciaSimulada,
+            p_estado_final: 'APROBADO',
+            p_motivo_fallo: null,
+          },
+        });
+      } catch (_e) {}
+
+      await dispatchTargetedNotification({
+        recipientUserId: professionalId,
+        roleTarget: 'profesional',
+        title: 'Retiro aprobado',
+        body: `Tu retiro ${reserved.referenciaSimulada} por ${formatCOP(
+          reserved.monto
+        )} COP hacia ${reserved.destinoDetalle} fue APROBADO.`,
+        type: 'PRO_RECHARGE_APPROVED',
+        entityType: 'WALLET',
+        entityId: reserved.referenciaSimulada,
+      }).catch(() => {});
+    } else {
+      // FALLIDO -> Reintegro atómico e inmediato al saldo_disponible
+      const balBeforeRefund = Math.max(0, Number(wallet.saldo_disponible_cop) || 0);
+      const balAfterRefund = balBeforeRefund + reserved.monto;
+      wallet.saldo_disponible_cop = balAfterRefund;
+      wallet.prepaid_balance_cop = balAfterRefund;
+      wallet.version = (wallet.version || 1) + 1;
+
+      reserved.txDebit.status = 'REJECTED';
+      reserved.txDebit.estado = 'REJECTED';
+
+      const refundRef = `REFUND-${reserved.referenciaSimulada}`;
+      refundTx = {
+        id: `wtx-${walletTransactionsList.length + 1}`,
+        professional_id: professionalId,
+        booking_code: null,
+        type: 'PAYOUT_FAILED_REFUND',
+        tipo: 'reembolso_retiro',
+        amount_cop: reserved.monto,
+        monto_cop: reserved.monto,
+        sign: 1,
+        signo: 1,
+        balance_before_cop: balBeforeRefund,
+        balance_after_cop: balAfterRefund,
+        status: 'APPROVED',
+        estado: 'APPROVED',
+        reference: refundRef,
+        referencia: refundRef,
+        idempotency_key: `sim-payout-refund-${reserved.referenciaSimulada}`,
+        description: `Reintegro automático por fallo en retiro ${reserved.referenciaSimulada} (${simResult.motivo_fallo})`,
+        created_at: simResult.processed_at,
+      };
+      walletTransactionsList.unshift(refundTx);
+      db.transacciones_billetera.unshift(refundTx);
+
+      try {
+        await supabaseRest('rpc/finalizar_retiro_simulado', {
+          method: 'POST',
+          body: {
+            p_referencia_simulada: reserved.referenciaSimulada,
+            p_estado_final: 'FALLIDO',
+            p_motivo_fallo: simResult.motivo_fallo,
+          },
+        });
+      } catch (_e) {}
+
+      await dispatchTargetedNotification({
+        recipientUserId: professionalId,
+        roleTarget: 'profesional',
+        title: 'Retiro fallido — Saldo reintegrado',
+        body: `El retiro ${reserved.referenciaSimulada} falló (${simResult.motivo_fallo}). Se reintegraron automáticamente ${formatCOP(
+          reserved.monto
+        )} COP a tu saldo disponible.`,
+        type: 'PRO_RECHARGE_REJECTED',
+        entityType: 'WALLET',
+        entityId: reserved.referenciaSimulada,
+      }).catch(() => {});
+    }
+
+    return {
+      exito: true,
+      retiro: retiroRow,
+      estado: retiroRow.estado,
+      referencia_simulada: reserved.referenciaSimulada,
+      motivo_fallo: retiroRow.motivo_fallo,
+      saldo_anterior_cop: reserved.balanceBefore,
+      saldo_disponible_cop: wallet.saldo_disponible_cop,
+      saldo_retenido_cop: wallet.saldo_retenido_cop || 0,
+      reintegrado: retiroRow.estado === 'FALLIDO',
+      movimiento_reembolso: refundTx,
+      fail_test_amount_cop: MOCK_PAYOUT_FAIL_TEST_AMOUNT_COP,
+    };
+  });
+}
+
 module.exports = {
   WOMPI_CONFIG,
   OFFICIAL_VOID_NOTIFICATION_MESSAGE,
   WOMPI_SANDBOX_TEST_PARAMS,
+  MOCK_PAYOUT_FAIL_TEST_AMOUNT_COP,
   computeWompiIntegritySignature,
   computeWompiWebhookChecksum,
   evaluateWompiSandboxPaymentOutcome,
@@ -1425,8 +2731,16 @@ module.exports = {
   getWalletTransactionDetail,
   createWompiSandboxTransaction,
   requestAdminWompiRechargeVoid,
+  confirmAdminWompiRechargeVoid,
   executeWompiSandboxPaymentAndWebhook,
   handleWompiSandboxWebhook,
   chargeBookingCommissionByStage,
   refundStage1CommissionOnCancel,
+  releaseRetainedBalanceOnServiceComplete,
+  listProfessionalPayoutAccounts,
+  saveProfessionalPayoutAccount,
+  requestSimulatedProfessionalPayout,
+  listProfessionalWithdrawals,
+  requestProfessionalWithdrawal,
+  resolveProfessionalWithdrawalByAdmin,
 };

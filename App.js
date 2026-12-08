@@ -21,6 +21,7 @@ import ProfileScreen from './src/screens/ProfileScreen';
 import EditClientProfileScreen from './src/screens/EditClientProfileScreen';
 import AllCategoriesScreen from './src/screens/AllCategoriesScreen';
 import CategoryDetailScreen from './src/screens/CategoryDetailScreen';
+import ProfessionalProfileScreen from './src/screens/ProfessionalProfileScreen';
 import ServiceDetailScreen from './src/screens/ServiceDetailScreen';
 import BookServiceScreen from './src/screens/BookServiceScreen';
 import ServiceInProgressScreen from './src/screens/ServiceInProgressScreen';
@@ -37,6 +38,7 @@ import BookingTrackingScreen from './src/screens/BookingTrackingScreen';
 import AccountSelectionScreen from './src/screens/AccountSelectionScreen';
 import ClientRegistrationScreen from './src/screens/ClientRegistrationScreen';
 import SpecialistRegistrationScreen from './src/screens/SpecialistRegistrationScreen';
+import IdentityVerificationScreen from './src/screens/IdentityVerificationScreen';
 import SpecialistProfileSetupScreen from './src/screens/SpecialistProfileSetupScreen';
 import ServicesAndPricingScreen from './src/screens/ServicesAndPricingScreen';
 import AvailabilityAndZoneScreen from './src/screens/AvailabilityAndZoneScreen';
@@ -45,7 +47,6 @@ import ProProfileActivatedScreen from './src/screens/ProProfileActivatedScreen';
 import ProDashboardScreen from './src/screens/ProDashboardScreen';
 import AgendaScreen from './src/screens/AgendaScreen';
 import BilleteraScreen from './src/screens/BilleteraScreen';
-import WalletRechargeScreen from './src/screens/WalletRechargeScreen';
 import WompiSandboxCheckoutScreen from './src/screens/WompiSandboxCheckoutScreen';
 import WompiTransactionResultScreen from './src/screens/WompiTransactionResultScreen';
 import InsufficientBalanceScreen from './src/screens/InsufficientBalanceScreen';
@@ -84,6 +85,7 @@ export default function App() {
           <Stack.Screen name="EditClientProfile" component={EditClientProfileScreen} />
           <Stack.Screen name="AllCategories" component={AllCategoriesScreen} />
           <Stack.Screen name="CategoryDetail" component={CategoryDetailScreen} />
+          <Stack.Screen name="ProfessionalProfile" component={ProfessionalProfileScreen} />
           <Stack.Screen name="ServiceDetail" component={ServiceDetailScreen} />
           <Stack.Screen name="BookService" component={BookServiceScreen} />
           <Stack.Screen name="ServiceInProgress" component={ServiceInProgressScreen} />
@@ -100,6 +102,7 @@ export default function App() {
           <Stack.Screen name="AccountSelection" component={AccountSelectionScreen} />
           <Stack.Screen name="ClientRegistration" component={ClientRegistrationScreen} />
           <Stack.Screen name="SpecialistRegistration" component={SpecialistRegistrationScreen} />
+          <Stack.Screen name="IdentityVerification" component={IdentityVerificationScreen} />
           <Stack.Screen name="SpecialistProfileSetup" component={SpecialistProfileSetupScreen} />
           <Stack.Screen name="ServicesAndPricing" component={ServicesAndPricingScreen} />
           <Stack.Screen name="AvailabilityAndZone" component={AvailabilityAndZoneScreen} />
@@ -108,7 +111,6 @@ export default function App() {
           <Stack.Screen name="ProDashboard" component={ProDashboardScreen} />
           <Stack.Screen name="Agenda" component={AgendaScreen} />
           <Stack.Screen name="Billetera" component={BilleteraScreen} />
-          <Stack.Screen name="WalletRecharge" component={WalletRechargeScreen} />
           <Stack.Screen name="WompiSandboxCheckout" component={WompiSandboxCheckoutScreen} />
           <Stack.Screen name="WompiTransactionResult" component={WompiTransactionResultScreen} />
           <Stack.Screen name="InsufficientBalance" component={InsufficientBalanceScreen} />
